@@ -626,3 +626,67 @@ async fn tenants_isolate_ingest_query_facets_export_and_restart() -> Result<()> 
     writers.join();
     Ok(())
 }
+
+#[tokio::test]
+async fn vector_zstd_jsonline_and_elasticsearch_bulk() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec![],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    let line = br#"{"message":"from vector","timestamp":"0","host":"a","container_name":"cart"}"#;
+    let compressed = zstd_native::compress(line, 1).unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(
+                "/insert/jsonline?_stream_fields=host,container_name&_msg_field=message&_time_field=timestamp",
+            )
+            .header("content-encoding", "zstd")
+            .body(Body::from(compressed))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let bulk = b"{\"index\":{\"_index\":\"vector\"}}\n{\"message\":\"from bulk\",\"timestamp\":\"0\",\"host\":\"a\",\"container_name\":\"cart\"}\n";
+    let compressed = zstd_native::compress(bulk, 1).unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(
+                "/insert/elasticsearch/_bulk?_stream_fields=host,container_name&_msg_field=message&_time_field=timestamp",
+            )
+            .header("content-encoding", "zstd")
+            .body(Body::from(compressed))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("\"errors\":false"));
+
+    let rows = query(&app, "*").await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["_msg"] == "from vector"));
+    assert!(rows.iter().any(|row| row["_msg"] == "from bulk"));
+    assert!(
+        rows.iter()
+            .all(|row| row["_stream"] == "{container_name=\"cart\",host=\"a\"}")
+    );
+    drop(app);
+    readers.join();
+    writers.join();
+    Ok(())
+}
