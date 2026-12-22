@@ -1,0 +1,11 @@
+.git
+target
+data
+sflogs-data
+bench-results
+dist
+charts
+docs
+**/*.wal
+**/*.log
+**/*.tgz

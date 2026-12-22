@@ -1,0 +1,39 @@
+{{- if .Values.vector.enabled -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sflogs.vectorName" . }}
+  labels:
+    {{- include "sflogs.labels" . | nindent 4 }}
+data:
+  vector.yaml: |
+    data_dir: /vector-data-dir
+    sources:
+      kubernetes:
+        type: kubernetes_logs
+    transforms:
+      parse:
+        type: remap
+        inputs: [kubernetes]
+        source: |
+          parsed, err = parse_json(.message)
+          if err == null && is_object(parsed) {
+            . = merge(., object!(parsed))
+          }
+    sinks:
+      sflogs:
+        type: elasticsearch
+        inputs: [parse]
+        endpoints: ["http://{{ include "sflogs.fullname" . }}:{{ .Values.service.port }}/insert/elasticsearch/"]
+        mode: bulk
+        api_version: v8
+        compression: {{ .Values.vector.compression }}
+        query:
+          _msg_field: message,msg,_msg,log
+          _time_field: timestamp
+          _stream_fields: {{ .Values.streamFields | quote }}
+        request:
+          headers:
+            AccountID: {{ .Values.vector.accountID | quote }}
+            ProjectID: {{ .Values.vector.projectID | quote }}
+{{- end }}

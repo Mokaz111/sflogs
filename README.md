@@ -52,6 +52,30 @@ curl -fsS -X POST http://127.0.0.1:9428/internal/force_flush
 
 只应返回第一条。默认 `group_commit` 下，写入成功（204）表示该批已进入 WAL。约每秒冻结一次、默认每 5 秒落盘；可设 `--shards N`、`--flush-interval 秒数`、`--wal none|async|group_commit|sync` 和 `--retention-days N`（`0` 表示不按天删除）。`POST /internal/compact` 触发合并。
 
+## 容器
+
+镜像监听 `0.0.0.0:9428`，数据目录是 `/data`，以 uid `10001` 运行：
+
+```sh
+docker build -t sflogs:0.1.0 .
+docker run --rm -p 9428:9428 -v sflogs-data:/data sflogs:0.1.0
+```
+
+需要 Stream 字段时，在镜像名后面追加参数，例如 `--stream-fields app,host`。
+
+## Helm
+
+Chart 在 `charts/sflogs`，默认带上 Vector 采集。Vector 以 DaemonSet 读取节点上的容器日志，用 Elasticsearch bulk 和 `zstd` 写到集群内的 sflogs Service。sflogs 是单机存储，`replicaCount` 保持为 `1`。
+
+```sh
+docker build -t sflogs:0.1.0 .
+helm lint charts/sflogs
+helm package charts/sflogs --destination dist
+helm install sflogs dist/sflogs-0.1.0.tgz --namespace logs --create-namespace
+```
+
+安装后查询页是 `http://<release>-sflogs:9428/select`。把 `vector.enabled` 设为 `false` 可以只部署存储。镜像仓库、持久卷大小、Stream 字段、Vector 镜像和租户头在 `values.yaml` 里改。
+
 - POST `/insert/jsonline`：每批 ≤32 MiB，每行 ≤1 MiB。`_stream_fields` 查询参数优先于同名请求头和命令行默认值。整批先解析，坏行返回 400 和行号。`_time` 支持 RFC3339、整数毫秒/微秒/纳秒，缺省取接收时间；`_msg` 缺省为空串。对象按点展开至 5 层，拒绝含字面点的路径分量和重复键。非规范整数（含 `-0`）、小数、指数及超出 i64 的数字作为原文字符串保存。写入请求可带 `Content-Encoding: zstd` 或 `gzip`，解压后仍不超过 32 MiB。`_msg_field`、`_time_field`、`ignore_fields` 可用查询参数或 `VL-Msg-Field`、`VL-Time-Field`、`VL-Ignore-Fields` 请求头指定；查询参数优先。映射字段按逗号列表取第一个非空值。`_time_field` 的 `"0"` 或 `0` 使用接收时间。
 - POST `/insert/loki/api/v1/push` 与 `/loki/api/v1/push`：Loki JSON push。Stream 标签写入对应字段并作为 Stream。
 - POST `/insert/opentelemetry/v1/logs` 与 `/v1/logs`：OTLP HTTP/JSON。

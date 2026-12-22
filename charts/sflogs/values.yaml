@@ -1,0 +1,33 @@
+image:
+  repository: sflogs
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 9428
+
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: ""
+
+streamFields: kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name
+wal: group_commit
+retentionDays: 7
+flushInterval: 5
+
+resources: {}
+
+vector:
+  enabled: true
+  image:
+    repository: timberio/vector
+    tag: "0.64.0-debian"
+    pullPolicy: IfNotPresent
+  compression: zstd
+  accountID: "0"
+  projectID: "0"
+  resources: {}
