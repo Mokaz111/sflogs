@@ -79,6 +79,14 @@ fn router(app: App) -> Router {
         .route("/loki/api/v1/push", post(http::insert_loki))
         .route("/insert/opentelemetry/v1/logs", post(http::insert_otlp))
         .route("/v1/logs", post(http::insert_otlp))
+        .route(
+            "/insert/elasticsearch/_bulk",
+            post(http::insert_elasticsearch),
+        )
+        .route(
+            "/insert/elasticsearch/_cluster/health",
+            get(http::elasticsearch_health),
+        )
         .route("/select/logsql/query", get(http::query).post(http::query))
         .route("/select/logsql/hits", get(http::hits).post(http::hits))
         .route("/select/logsql/query_stats", get(http::query_stats))

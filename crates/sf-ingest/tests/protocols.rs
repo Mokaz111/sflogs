@@ -1,4 +1,6 @@
-use sf_ingest::{parse_loki, parse_otlp};
+use sf_ingest::{
+    FieldMap, parse_elasticsearch_bulk, parse_json_lines_with_map, parse_loki, parse_otlp,
+};
 
 #[test]
 fn loki_and_otlp_normalize_to_json_line_records() {
@@ -17,4 +19,37 @@ fn loki_and_otlp_normalize_to_json_line_records() {
         rows[0].record.fields["host"],
         sf_types::ScalarValue::Utf8("a".into())
     );
+}
+
+#[test]
+fn vector_fields_and_elasticsearch_bulk_map_message_and_time() {
+    let map = FieldMap {
+        msg_fields: vec!["message".into(), "msg".into()],
+        time_fields: vec!["timestamp".into()],
+        ignore_fields: vec!["event.original".into(), "log.*".into()],
+    };
+    let rows = parse_json_lines_with_map(
+        br#"{"message":"","msg":"checkout","timestamp":"0","host":"a","event":{"original":"raw"},"log":{"offset":9}}"#,
+        &["host".into()],
+        42,
+        &map,
+    )
+    .unwrap();
+    assert_eq!(rows[0].record.message, "checkout");
+    assert_eq!(rows[0].record.timestamp, 42);
+    assert_eq!(rows[0].labels["host"], "a");
+    assert!(!rows[0].record.fields.contains_key("event.original"));
+    assert!(!rows[0].record.fields.contains_key("log.offset"));
+
+    let (rows, actions) = parse_elasticsearch_bulk(
+        b"{\"create\":{}}\n{\"message\":\"from bulk\",\"timestamp\":\"1797552000000000001\",\"host\":\"b\"}\n{\"index\":{\"_index\":\"logs\"}}\n{\"message\":\"second\",\"timestamp\":\"1797552000000000002\",\"host\":\"b\"}\n",
+        &["host".into()],
+        0,
+        &map,
+    )
+    .unwrap();
+    assert_eq!(actions, ["create", "index"]);
+    assert_eq!(rows[0].record.message, "from bulk");
+    assert_eq!(rows[1].record.timestamp, 1_797_552_000_000_000_002);
+    assert!(parse_elasticsearch_bulk(b"{\"delete\":{}}\n{}\n", &[], 0, &map).is_err());
 }

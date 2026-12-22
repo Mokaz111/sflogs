@@ -29,7 +29,7 @@
 ### 1.3 In-Scope 与 Out-of-Scope（V1 边界）
 
 - **V1 必做（In-Scope）**：
-  - 接入协议：JSON Lines（NDJSON）、Loki Push API、OTLP HTTP/JSON；
+  - 接入协议：JSON Lines（NDJSON）、Loki Push API、OTLP HTTP/JSON、Elasticsearch bulk 写入子集；
   - 存储引擎：按 UTC 天分区、不可变 Native Part、全字段动态拆列、级联列编码 + zstd(1~3)、自适应 Token Bloom、按天 `indexdb`；
   - 可靠性：4 级可配置 WAL、原子 `parts.json` 发布、崩溃恢复与孤儿清理、内存/磁盘背压；
   - 合并与清理：三级合并（In-memory → Small → Big）、IO 限速、按天 O(1) 过期删除；
@@ -74,7 +74,7 @@ $$\text{主存储压缩比} = \frac{\text{原始标准化日志 Payload 字节�
 ### 2.1 V1 单机总体架构
 
 ```text
-                JSON Lines / Loki / OTLP         Browser (/select) / LogsQL API / CLI Export
+          JSON Lines / Loki / OTLP / ES bulk     Browser (/select) / LogsQL API / CLI Export
                            │                                       │
                            ▼                                       ▼
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
@@ -238,7 +238,7 @@ Stream 划分过细（误将 `trace_id`/`user_id` 放入 `_stream_fields`）是�
 ### 4.1 写入热路径
 
 ```text
-HTTP Batch (JSON Lines / Loki / OTLP)
+HTTP Batch (JSON Lines / Loki / OTLP / ES bulk)
    │
    ▼  [并发解析，零全局锁]
 字段归一化 + StreamId 解析（优先命中内存分区 StreamCache，未命中写入 indexdb Memtable）
@@ -654,7 +654,7 @@ sflogs/
 │   ├── sf-format/              # Native Part 磁盘格式读写、Block Builder、级联编码选择器、Golden Tests
 │   ├── sf-wal/                 # 4 级可配置 WAL、Group Commit、分段截断与崩溃恢复
 │   ├── sf-storage/             # Partition Manager、parts.json 原子发布、Compaction、Retention、内存/IO 治理
-│   ├── sf-ingest/              # JSON Lines / Loki / OTLP 解析归一化、Stream 提取与基数防护
+│   ├── sf-ingest/              # JSON Lines / Loki / OTLP / ES bulk 解析归一化、Stream 提取与基数防护
 │   ├── sf-query/               # LogsQL Lexer/Parser、AST、Pruner、向量化执行器与 15 个管道算子
 │   ├── sf-ui/                  # [Default Feature: ui] 内嵌预压缩 Web UI 静态资源路由（类 vmui）
 │   ├── sf-export/              # [Optional Feature] 标准 Parquet 导出器与受控 Schema 映射

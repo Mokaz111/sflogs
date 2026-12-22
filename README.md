@@ -52,9 +52,42 @@ curl -fsS -X POST http://127.0.0.1:9428/internal/force_flush
 
 只应返回第一条。默认 `group_commit` 下，写入成功（204）表示该批已进入 WAL。约每秒冻结一次、默认每 5 秒落盘；可设 `--shards N`、`--flush-interval 秒数`、`--wal none|async|group_commit|sync` 和 `--retention-days N`（`0` 表示不按天删除）。`POST /internal/compact` 触发合并。
 
-- POST `/insert/jsonline`：每批 ≤32 MiB，每行 ≤1 MiB。`_stream_fields` 查询参数优先于同名请求头和命令行默认值。整批先解析，坏行返回 400 和行号。`_time` 支持 RFC3339、整数毫秒/微秒/纳秒，缺省取接收时间；`_msg` 缺省为空串。对象按点展开至 5 层，拒绝含字面点的路径分量和重复键。非规范整数（含 `-0`）、小数、指数及超出 i64 的数字作为原文字符串保存。
+- POST `/insert/jsonline`：每批 ≤32 MiB，每行 ≤1 MiB。`_stream_fields` 查询参数优先于同名请求头和命令行默认值。整批先解析，坏行返回 400 和行号。`_time` 支持 RFC3339、整数毫秒/微秒/纳秒，缺省取接收时间；`_msg` 缺省为空串。对象按点展开至 5 层，拒绝含字面点的路径分量和重复键。非规范整数（含 `-0`）、小数、指数及超出 i64 的数字作为原文字符串保存。写入请求可带 `Content-Encoding: zstd` 或 `gzip`，解压后仍不超过 32 MiB。`_msg_field`、`_time_field`、`ignore_fields` 可用查询参数或 `VL-Msg-Field`、`VL-Time-Field`、`VL-Ignore-Fields` 请求头指定；查询参数优先。映射字段按逗号列表取第一个非空值。`_time_field` 的 `"0"` 或 `0` 使用接收时间。
 - POST `/insert/loki/api/v1/push` 与 `/loki/api/v1/push`：Loki JSON push。Stream 标签写入对应字段并作为 Stream。
 - POST `/insert/opentelemetry/v1/logs` 与 `/v1/logs`：OTLP HTTP/JSON。
+- POST `/insert/elasticsearch/_bulk`：Elasticsearch / OpenSearch bulk 写入子集，只接受 `index` 和 `create`。成功返回 `{"errors":false,...}`。`GET /insert/elasticsearch/_cluster/health` 返回 green，供采集端健康检查。
+
+Vector 可用 HTTP JSON 或 Elasticsearch sink 写入，压缩用 `zstd`：
+
+```yaml
+sinks:
+  sflogs:
+    type: http
+    inputs: [app]
+    uri: http://127.0.0.1:9428/insert/jsonline?_stream_fields=host,container_name&_msg_field=message&_time_field=timestamp
+    compression: zstd
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    healthcheck:
+      enabled: false
+```
+
+```yaml
+sinks:
+  sflogs:
+    type: elasticsearch
+    inputs: [app]
+    endpoints: ["http://127.0.0.1:9428/insert/elasticsearch/"]
+    mode: bulk
+    api_version: v8
+    compression: zstd
+    query:
+      _msg_field: message
+      _time_field: timestamp
+      _stream_fields: host,container_name
+```
 - GET/POST `/select/logsql/query`：URL 或表单参数 `query`（默认 `*`）、`start`、`end`、`limit`。支持时间、Stream 等值/正则、词项/短语/前缀、字段过滤，以及 `fields`、`delete`、`rename`、`copy`、`filter`、`sort`、`limit`、`offset`、`unpack_json`、`extract`、`format`、`stats`、`uniq`、`first`/`last`、`math`。无阻塞管道时仍流式返回。
 - GET/POST `/select/logsql/hits`：按 `step`（默认 `1m`）返回命中计数。
 - GET/POST `/select/logsql/field_names`、`field_values`、`streams`、`stats_query`、`stats_query_range`、`tail`、`export`

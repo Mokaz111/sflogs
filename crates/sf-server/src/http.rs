@@ -10,9 +10,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use sf_ingest::{parse_json_lines, parse_loki, parse_otlp, parse_timestamp};
+use sf_ingest::{
+    FieldMap, parse_elasticsearch_bulk, parse_json_lines_with_map, parse_loki, parse_otlp,
+    parse_timestamp,
+};
 use sf_query::{Query as Plan, render_fields, render_row};
 use sf_types::TenantId;
+use std::io::Read;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -68,10 +72,83 @@ pub fn fields(s: &str) -> Vec<String> {
         .collect()
 }
 
-#[derive(Deserialize)]
+const MAX_INSERT_BYTES: usize = 32 << 20;
+
+#[derive(Deserialize, Default)]
 pub struct InsertParams {
     #[serde(rename = "_stream_fields")]
     stream_fields: Option<String>,
+    #[serde(rename = "_msg_field")]
+    msg_field: Option<String>,
+    #[serde(rename = "_time_field")]
+    time_field: Option<String>,
+    ignore_fields: Option<String>,
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Failure> {
+    headers
+        .get(name)
+        .map(|value| value.to_str().map_err(bad))
+        .transpose()
+}
+
+fn insert_stream_fields(
+    app: &App,
+    params: &InsertParams,
+    headers: &HeaderMap,
+) -> Result<Vec<String>, Failure> {
+    Ok(params
+        .stream_fields
+        .as_deref()
+        .or(header_text(headers, "_stream_fields")?)
+        .or(header_text(headers, "VL-Stream-Fields")?)
+        .map(fields)
+        .unwrap_or_else(|| app.stream_fields.clone()))
+}
+
+fn insert_map(params: &InsertParams, headers: &HeaderMap) -> Result<FieldMap, Failure> {
+    let pick =
+        |query: &Option<String>, header: &str, alias: &str| -> Result<Vec<String>, Failure> {
+            Ok(query
+                .as_deref()
+                .or(header_text(headers, header)?)
+                .or(header_text(headers, alias)?)
+                .map(fields)
+                .unwrap_or_default())
+        };
+    Ok(FieldMap {
+        msg_fields: pick(&params.msg_field, "_msg_field", "VL-Msg-Field")?,
+        time_fields: pick(&params.time_field, "_time_field", "VL-Time-Field")?,
+        ignore_fields: pick(&params.ignore_fields, "ignore_fields", "VL-Ignore-Fields")?,
+    })
+}
+
+fn decode_insert_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, Failure> {
+    let encoding = header_text(headers, "content-encoding")?
+        .unwrap_or("identity")
+        .trim()
+        .to_ascii_lowercase();
+    let decoded = match encoding.as_str() {
+        "" | "identity" => return Ok(body),
+        "zstd" => {
+            let mut dst = vec![0; MAX_INSERT_BYTES + 1];
+            let n = zstd_native::decompress_to_slice(&body, &mut dst).map_err(bad)?;
+            dst.truncate(n);
+            dst
+        }
+        "gzip" => {
+            let mut decoder =
+                flate2::read::GzDecoder::new(body.as_ref()).take((MAX_INSERT_BYTES + 1) as u64);
+            let mut dst = Vec::new();
+            decoder.read_to_end(&mut dst).map_err(bad)?;
+            dst
+        }
+        other => return Err(bad(format!("unsupported content-encoding {other}"))),
+    };
+    if decoded.len() > MAX_INSERT_BYTES {
+        return Err(bad("decoded insert body exceeds 32 MiB"));
+    }
+    Ok(Bytes::from(decoded))
 }
 
 pub async fn insert(
@@ -82,18 +159,11 @@ pub async fn insert(
 ) -> Result<StatusCode, Failure> {
     let tenant = parse_tenant(&headers)?;
     let received = now();
-    let stream_fields = params
-        .stream_fields
-        .as_deref()
-        .or(headers
-            .get("_stream_fields")
-            .map(|v| v.to_str())
-            .transpose()
-            .map_err(bad)?)
-        .map(fields)
-        .unwrap_or_else(|| app.stream_fields.clone());
+    let body = decode_insert_body(&headers, body)?;
+    let stream_fields = insert_stream_fields(&app, &params, &headers)?;
+    let map = insert_map(&params, &headers)?;
     ingest_rows(app, tenant, move || {
-        parse_json_lines(&body, &stream_fields, received)
+        parse_json_lines_with_map(&body, &stream_fields, received, &map)
     })
     .await
 }
@@ -105,6 +175,7 @@ pub async fn insert_loki(
 ) -> Result<StatusCode, Failure> {
     let tenant = parse_tenant(&headers)?;
     let received = now();
+    let body = decode_insert_body(&headers, body)?;
     ingest_rows(app, tenant, move || parse_loki(&body, received)).await
 }
 
@@ -116,20 +187,71 @@ pub async fn insert_otlp(
 ) -> Result<StatusCode, Failure> {
     let tenant = parse_tenant(&headers)?;
     let received = now();
-    let stream_fields = params
-        .stream_fields
-        .as_deref()
-        .or(headers
-            .get("_stream_fields")
-            .map(|v| v.to_str())
-            .transpose()
-            .map_err(bad)?)
-        .map(fields)
-        .unwrap_or_else(|| app.stream_fields.clone());
+    let body = decode_insert_body(&headers, body)?;
+    let stream_fields = insert_stream_fields(&app, &params, &headers)?;
     ingest_rows(app, tenant, move || {
         parse_otlp(&body, &stream_fields, received)
     })
     .await
+}
+
+pub async fn elasticsearch_health() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [("content-type", "application/json")],
+        r#"{"status":"green"}"#,
+    )
+}
+
+pub async fn insert_elasticsearch(
+    State(app): State<App>,
+    Query(params): Query<InsertParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    let tenant = parse_tenant(&headers)?;
+    let received = now();
+    let body = decode_insert_body(&headers, body)?;
+    let stream_fields = insert_stream_fields(&app, &params, &headers)?;
+    let map = insert_map(&params, &headers)?;
+    let actions = app
+        .ingest
+        .run(move || {
+            let (rows, actions) =
+                parse_elasticsearch_bulk(&body, &stream_fields, received, &map).map_err(bad)?;
+            let count = rows.len() as u64;
+            let bytes: u64 = rows.iter().map(|row| row.raw_bytes).sum();
+            let live_rows = rows.clone();
+            if app.storage.insert_tenant(tenant, rows).map_err(|error| {
+                app.metrics
+                    .ingest_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                internal(error)
+            })? {
+                app.storage.freeze().map_err(internal)?;
+            }
+            app.live.lock().unwrap().push_records(tenant, &live_rows);
+            app.metrics
+                .ingest_rows
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            app.metrics
+                .ingest_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            Ok(actions)
+        })
+        .await
+        .map_err(busy)??;
+    let items = actions
+        .iter()
+        .map(|action| format!(r#"{{"{action}":{{"status":201}}}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((
+        StatusCode::OK,
+        [("content-type", "application/json")],
+        format!(r#"{{"took":0,"errors":false,"items":[{items}]}}"#),
+    )
+        .into_response())
 }
 
 async fn ingest_rows(

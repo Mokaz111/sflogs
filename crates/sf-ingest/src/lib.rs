@@ -2,10 +2,12 @@
 //! belong to storage; ingestion preserves each row's scalar types.
 #![forbid(unsafe_code)]
 
+mod elastic;
 mod json;
 mod loki;
 mod otlp;
 
+pub use elastic::parse_elasticsearch_bulk;
 pub use loki::parse_loki;
 pub use otlp::parse_otlp;
 
@@ -21,6 +23,15 @@ const DEFAULT_DEPTH: usize = 5;
 const OVERFLOW: &str = "_overflow_fields";
 const RESERVED: &[&str] = &["_time", "_msg", "_stream", "_stream_id", OVERFLOW];
 type Fields = BTreeMap<String, ScalarValue>;
+
+/// Optional ingest field mapping used by Vector and other collectors.
+/// Empty lists keep the native `_msg` and `_time` fields.
+#[derive(Clone, Debug, Default)]
+pub struct FieldMap {
+    pub msg_fields: Vec<String>,
+    pub time_fields: Vec<String>,
+    pub ignore_fields: Vec<String>,
+}
 
 /// Convert RFC3339 or a signed decimal Unix timestamp to UTC nanoseconds.
 /// Absolute values below 10^13 are milliseconds, below 10^16 microseconds,
@@ -69,7 +80,18 @@ pub fn parse_json_lines(
     stream_fields: &[String],
     received_ns: i64,
 ) -> Result<Vec<InputRecord>> {
-    parse_json_lines_with_depth(body, stream_fields, received_ns, DEFAULT_DEPTH)
+    parse_json_lines_with_map(body, stream_fields, received_ns, &FieldMap::default())
+}
+
+/// As [`parse_json_lines`], then apply `_msg_field`, `_time_field` and
+/// `ignore_fields` mapping. The first non-empty mapped field wins.
+pub fn parse_json_lines_with_map(
+    body: &[u8],
+    stream_fields: &[String],
+    received_ns: i64,
+    map: &FieldMap,
+) -> Result<Vec<InputRecord>> {
+    parse_json_lines_with_depth_map(body, stream_fields, received_ns, DEFAULT_DEPTH, map)
 }
 
 /// As [`parse_json_lines`], with a limit on dotted field path components
@@ -83,11 +105,49 @@ pub fn parse_json_lines_with_depth(
     received_ns: i64,
     max_depth: usize,
 ) -> Result<Vec<InputRecord>> {
+    parse_json_lines_with_depth_map(
+        body,
+        stream_fields,
+        received_ns,
+        max_depth,
+        &FieldMap::default(),
+    )
+}
+
+fn parse_json_lines_with_depth_map(
+    body: &[u8],
+    stream_fields: &[String],
+    received_ns: i64,
+    max_depth: usize,
+    map: &FieldMap,
+) -> Result<Vec<InputRecord>> {
     ensure!(
         (1..=json::MAX_DEPTH).contains(&max_depth),
         "flatten depth must be between 1 and {}",
         json::MAX_DEPTH
     );
+    let keys = stream_keys(stream_fields)?;
+
+    let mut records = Vec::new();
+    let mut scratch = Vec::new();
+    for (i, bytes) in body.split(|&b| b == b'\n').enumerate() {
+        let line = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        ensure!(
+            line.len() <= MAX_LINE_BYTES,
+            "line {}: exceeds 1 MiB",
+            i + 1
+        );
+        if line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+            continue;
+        }
+        let row = parse_line(line, &keys, received_ns, max_depth, map, &mut scratch)
+            .map_err(|err| anyhow!("line {}: {err:#}", i + 1))?;
+        records.push(row);
+    }
+    Ok(records)
+}
+
+pub(crate) fn stream_keys(stream_fields: &[String]) -> Result<BTreeSet<&str>> {
     let mut keys = BTreeSet::new();
     for key in stream_fields {
         // canonical_stream quotes label values, but not label names.
@@ -105,24 +165,19 @@ pub fn parse_json_lines_with_depth(
         keys.len() < MAX_FIELDS,
         "at most 999 distinct stream fields allowed"
     );
+    Ok(keys)
+}
 
-    let mut records = Vec::new();
+pub(crate) fn parse_mapped_line(
+    line: &[u8],
+    stream_fields: &[String],
+    received_ns: i64,
+    map: &FieldMap,
+) -> Result<InputRecord> {
+    ensure!(line.len() <= MAX_LINE_BYTES, "line exceeds 1 MiB");
+    let keys = stream_keys(stream_fields)?;
     let mut scratch = Vec::new();
-    for (i, bytes) in body.split(|&b| b == b'\n').enumerate() {
-        let line = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        ensure!(
-            line.len() <= MAX_LINE_BYTES,
-            "line {}: exceeds 1 MiB",
-            i + 1
-        );
-        if line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
-            continue;
-        }
-        let row = parse_line(line, &keys, received_ns, max_depth, &mut scratch)
-            .map_err(|err| anyhow!("line {}: {err:#}", i + 1))?;
-        records.push(row);
-    }
-    Ok(records)
+    parse_line(line, &keys, received_ns, DEFAULT_DEPTH, map, &mut scratch)
 }
 
 fn parse_line(
@@ -130,21 +185,16 @@ fn parse_line(
     keys: &BTreeSet<&str>,
     received_ns: i64,
     depth: usize,
+    map: &FieldMap,
     scratch: &mut Vec<u8>,
 ) -> Result<InputRecord> {
     let mut object = json::object(std::str::from_utf8(line).context("invalid UTF-8")?)?;
-    let timestamp = match object.remove("_time").map(|v| v.get()) {
-        None => received_ns,
-        Some(s) if s.starts_with('"') => {
-            parse_timestamp(&serde_json::from_str::<String>(s)?).context("invalid _time")?
-        }
-        Some(s) => parse_timestamp(s).context("invalid _time")?,
-    };
-    let message = match object.remove("_msg") {
-        Some(value) => serde_json::from_str(value.get()).context("_msg must be a string")?,
-        None => String::new(),
-    };
-    let fields = fold_overflow(json::flatten(object, depth)?, keys)?;
+    let raw_time = object.remove("_time");
+    let raw_msg = object.remove("_msg");
+    let mut fields = fold_overflow(json::flatten(object, depth)?, keys)?;
+    let timestamp = mapped_timestamp(&raw_time, &fields, &map.time_fields, received_ns)?;
+    let message = mapped_message(&raw_msg, &fields, &map.msg_fields)?;
+    ignore_fields(&mut fields, &map.ignore_fields);
     let mut labels = StreamLabels::new();
     for &key in keys {
         let value = match fields.get(key) {
@@ -183,6 +233,116 @@ fn parse_line(
         labels,
         raw_bytes: scratch.len() as u64 + 1,
     })
+}
+
+fn mapped_timestamp(
+    raw_time: &Option<&serde_json::value::RawValue>,
+    fields: &Fields,
+    names: &[String],
+    received_ns: i64,
+) -> Result<i64> {
+    if names.is_empty() {
+        return match raw_time.as_ref().map(|v| v.get()) {
+            None => Ok(received_ns),
+            Some(s) if s.starts_with('"') => {
+                parse_timestamp(&serde_json::from_str::<String>(s)?).context("invalid _time")
+            }
+            Some(s) => parse_timestamp(s).context("invalid _time"),
+        };
+    }
+    for name in names {
+        if name == "_time" {
+            if let Some(value) = raw_time.as_ref()
+                && let Some(timestamp) = timestamp_value(value.get(), received_ns)?
+            {
+                return Ok(timestamp);
+            }
+            continue;
+        }
+        if let Some(value) = fields.get(name)
+            && let Some(timestamp) = scalar_timestamp(value, received_ns)?
+        {
+            return Ok(timestamp);
+        }
+    }
+    Ok(received_ns)
+}
+
+fn timestamp_value(raw: &str, received_ns: i64) -> Result<Option<i64>> {
+    let text = if raw.starts_with('"') {
+        serde_json::from_str::<String>(raw)?
+    } else {
+        raw.to_owned()
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text == "0" {
+        return Ok(Some(received_ns));
+    }
+    Ok(Some(parse_timestamp(&text).context("invalid _time")?))
+}
+
+fn scalar_timestamp(value: &ScalarValue, received_ns: i64) -> Result<Option<i64>> {
+    match value {
+        ScalarValue::Missing | ScalarValue::Null => Ok(None),
+        ScalarValue::Utf8(text) if text.is_empty() => Ok(None),
+        ScalarValue::Utf8(text) if text == "0" => Ok(Some(received_ns)),
+        ScalarValue::Utf8(text) => Ok(Some(parse_timestamp(text).context("invalid _time")?)),
+        ScalarValue::Int64(0) => Ok(Some(received_ns)),
+        ScalarValue::Int64(n) => Ok(Some(
+            parse_timestamp(&n.to_string()).context("invalid _time")?,
+        )),
+        _ => Err(anyhow!("_time field must be a string or integer")),
+    }
+}
+
+fn mapped_message(
+    raw_msg: &Option<&serde_json::value::RawValue>,
+    fields: &Fields,
+    names: &[String],
+) -> Result<String> {
+    if names.is_empty() {
+        return match raw_msg {
+            Some(value) => serde_json::from_str(value.get()).context("_msg must be a string"),
+            None => Ok(String::new()),
+        };
+    }
+    for name in names {
+        if name == "_msg" {
+            if let Some(value) = raw_msg {
+                let text: String =
+                    serde_json::from_str(value.get()).context("_msg must be a string")?;
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+            }
+            continue;
+        }
+        match fields.get(name) {
+            None | Some(ScalarValue::Missing | ScalarValue::Null) => continue,
+            Some(ScalarValue::Utf8(text)) if text.is_empty() => continue,
+            Some(ScalarValue::Utf8(text)) => return Ok(text.clone()),
+            Some(ScalarValue::Bool(v)) => return Ok(v.to_string()),
+            Some(ScalarValue::Int64(v)) => return Ok(v.to_string()),
+            Some(ScalarValue::Float64(v)) => return Ok(v.to_string()),
+        }
+    }
+    Ok(String::new())
+}
+
+fn ignore_fields(fields: &mut Fields, patterns: &[String]) {
+    if patterns.is_empty() {
+        return;
+    }
+    fields.retain(|name, _| {
+        !patterns.iter().any(|pattern| {
+            pattern
+                .strip_suffix('*')
+                .map(|prefix| name.starts_with(prefix))
+                .unwrap_or(name == pattern)
+        })
+    });
 }
 
 fn fold_overflow(mut fields: Fields, keys: &BTreeSet<&str>) -> Result<Fields> {
