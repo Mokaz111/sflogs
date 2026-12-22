@@ -1,0 +1,18 @@
+[package]
+name = "sf-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sf-codec.workspace = true
+sf-format.workspace = true
+sf-types.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

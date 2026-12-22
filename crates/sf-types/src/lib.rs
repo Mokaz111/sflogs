@@ -1,6 +1,7 @@
 //! Shared logical values and columnar batches. These are not disk layouts.
 #![forbid(unsafe_code)]
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -38,7 +39,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ScalarValue {
     Missing,
     Null,
@@ -48,12 +49,45 @@ pub enum ScalarValue {
     Bool(bool),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogRecord {
     pub timestamp: Timestamp,
     pub stream_id: StreamId,
     pub message: String,
     pub fields: BTreeMap<ColumnName, ScalarValue>,
+}
+
+/// Ingestion resolves the labels; the day partition assigns stream_id before
+/// sealing a block. Raw size counts one normalized NDJSON line with newline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputRecord {
+    pub record: LogRecord,
+    pub labels: StreamLabels,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRange {
+    pub start: Timestamp,
+    pub end: Timestamp,
+}
+
+impl TimeRange {
+    pub const ALL: Self = Self {
+        start: i64::MIN,
+        end: i64::MAX,
+    };
+    pub fn overlaps(self, min: Timestamp, max: Timestamp) -> bool {
+        self.start <= max && self.end >= min
+    }
+}
+
+pub fn canonical_stream(labels: &StreamLabels) -> String {
+    let fields = labels
+        .iter()
+        .map(|(name, value)| format!("{name}={}", serde_json::Value::String(value.clone())))
+        .collect::<Vec<_>>();
+    format!("{{{}}}", fields.join(","))
 }
 
 /// Low bit first. Padding bits are always zero.
@@ -149,6 +183,40 @@ pub struct NamedColumn {
     /// None means every row is present. A present null is not a missing field.
     pub presence: Option<Bitmap>,
     pub data: ColumnData,
+}
+
+impl NamedColumn {
+    /// Materialize only when crossing a row-oriented boundary.
+    pub fn value(&self, row: usize) -> ScalarValue {
+        use ScalarValue::*;
+        if self
+            .presence
+            .as_ref()
+            .is_some_and(|p| p.get(row) != Some(true))
+        {
+            return Missing;
+        }
+        let null = |bits: &Option<Bitmap>| bits.as_ref().is_some_and(|b| b.get(row) == Some(true));
+        match &self.data {
+            ColumnData::Missing => Missing,
+            ColumnData::Constant(v) => v.clone(),
+            ColumnData::Int64 { values, nulls } if !null(nulls) => Int64(values[row]),
+            ColumnData::Float64 { values, nulls } if !null(nulls) => Float64(values[row]),
+            ColumnData::Bool { values, nulls } if !null(nulls) => Bool(values.get(row).unwrap()),
+            ColumnData::Dictionary { dict, codes, nulls } if !null(nulls) => {
+                Utf8(dict.get(codes[row] as usize).unwrap().to_owned())
+            }
+            ColumnData::Utf8 {
+                data,
+                offsets,
+                nulls,
+            } if !null(nulls) => {
+                let range = offsets[row] as usize..offsets[row + 1] as usize;
+                Utf8(std::str::from_utf8(&data[range]).unwrap().to_owned())
+            }
+            _ => Null,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

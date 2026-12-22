@@ -1,0 +1,67 @@
+{
+  "format_version": 1,
+  "id": "v1",
+  "rows": 5,
+  "blocks": 2,
+  "raw_bytes": 500,
+  "compressed_bytes": 1087,
+  "min_ts": 5,
+  "max_ts": 20,
+  "max_wal_lsn": 0,
+  "streams": {
+    "7": {
+      "app": "api-7"
+    },
+    "18446744073709551615": {
+      "app": "api-18446744073709551615"
+    }
+  },
+  "num_shards": 1,
+  "files": {
+    "bloom.bin.0": {
+      "size": 0,
+      "crc32c": 0
+    },
+    "column_idxs.bin": {
+      "size": 58,
+      "crc32c": 1034976970
+    },
+    "column_names.bin": {
+      "size": 91,
+      "crc32c": 589361937
+    },
+    "columns_header.bin": {
+      "size": 317,
+      "crc32c": 1844779473
+    },
+    "columns_header_index.bin": {
+      "size": 120,
+      "crc32c": 1609566539
+    },
+    "index.bin": {
+      "size": 100,
+      "crc32c": 1835863460
+    },
+    "message_bloom.bin": {
+      "size": 0,
+      "crc32c": 0
+    },
+    "message_values.bin": {
+      "size": 51,
+      "crc32c": 1075268018
+    },
+    "metaindex.bin": {
+      "size": 72,
+      "crc32c": 476925677
+    },
+    "timestamps.bin": {
+      "size": 92,
+      "crc32c": 2269236823
+    },
+    "values.bin.0": {
+      "size": 186,
+      "crc32c": 3561183831
+    }
+  },
+  "metadata_crc32c": 3452708720
+}

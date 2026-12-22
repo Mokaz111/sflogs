@@ -1,0 +1,12 @@
+[package]
+name = "sf-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sf-types.workspace = true
+time.workspace = true

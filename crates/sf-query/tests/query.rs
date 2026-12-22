@@ -1,0 +1,201 @@
+use serde_json::json;
+use sf_query::{Query, render_row};
+use sf_types::{
+    ColumnBatch, ColumnData, NamedColumn, ScalarValue, StreamLabels, StringArena, TimeRange,
+};
+
+fn batch(timestamps: &[i64], messages: ColumnData) -> ColumnBatch {
+    ColumnBatch {
+        num_rows: timestamps.len(),
+        timestamps: timestamps.to_vec(),
+        stream_ids: vec![42; timestamps.len()],
+        columns: vec![NamedColumn {
+            name: "_msg".into(),
+            presence: None,
+            data: messages,
+        }],
+        selection: None,
+    }
+}
+
+fn text(messages: &[&str]) -> ColumnData {
+    let mut data = Vec::new();
+    let mut offsets = vec![0];
+    for message in messages {
+        data.extend(message.as_bytes());
+        offsets.push(data.len() as u32);
+    }
+    ColumnData::Utf8 {
+        data,
+        offsets,
+        nulls: None,
+    }
+}
+
+#[test]
+fn combined_query_keeps_physical_indices_and_leaves_global_limit_to_scanner() {
+    let query = Query::parse(
+        r#"_time:15m {app="checkout", env = "prod"} error "payment declined" | limit 1"#,
+        900_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(query.labels["app"], "checkout");
+    assert_eq!(query.labels["env"], "prod");
+    assert_eq!(query.limit, Some(1));
+    assert_eq!(
+        query.range,
+        TimeRange {
+            start: 0,
+            end: 900_000_000_000
+        }
+    );
+    let hit = "error: payment declined!";
+    let mut data = batch(
+        &[-1, 0, 1, 2, 3, query.range.end, query.range.end + 1],
+        text(&[
+            hit,
+            hit,
+            "errors: payment declined",
+            "error: payment was declined",
+            "ERROR: payment declined",
+            hit,
+            hit,
+        ]),
+    );
+    let original = data.clone();
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection.take(), Some(vec![1, 5]));
+    assert_eq!(data, original);
+    data.selection = Some(vec![5, 3, 2]);
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![5]));
+}
+
+#[test]
+fn timestamp_bounds_are_inclusive_and_preserve_nanoseconds() {
+    let query = Query::parse(
+        "_time:[2026-12-18T00:00:00.000000001Z, 2026-12-18T01:00:00Z]",
+        0,
+    )
+    .unwrap();
+    let TimeRange { start, end } = query.range;
+    assert_eq!(end - start, 3_600_000_000_000 - 1);
+    let mut data = batch(&[start - 1, start, end, end + 1], ColumnData::Missing);
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![1, 2]));
+}
+
+#[test]
+fn quotes_protect_delimiters_and_match_constant_messages() {
+    let query = Query::parse(r#"{app="a, } \"|"} "a \"| b"|limit 10"#, 0).unwrap();
+    assert_eq!(query.labels["app"], "a, } \"|");
+    let mut data = batch(
+        &[10, 20],
+        ColumnData::Constant(ScalarValue::Utf8("a \"| b".into())),
+    );
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection, None);
+}
+
+#[test]
+fn dictionary_tokens_respect_unicode_boundaries_nulls_and_presence() {
+    let mut data = batch(
+        &[0; 4],
+        ColumnData::Dictionary {
+            dict: StringArena {
+                data: "错误-42有错误".as_bytes().to_vec(),
+                offsets: vec![0, 9, 18],
+            },
+            codes: vec![0, 0, 0, 1],
+            nulls: Some([false, true, false, false].into_iter().collect()),
+        },
+    );
+    data.columns[0].presence = Some([true, true, false, true].into_iter().collect());
+    Query::parse("错误", 0).unwrap().filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![0]));
+}
+
+#[test]
+fn wildcard_does_not_require_a_message_or_expand_a_selection() {
+    let query = Query::parse("*", 0).unwrap();
+    assert_eq!(query.range, TimeRange::ALL);
+    assert_eq!(query.limit, None);
+    assert!(query.labels.is_empty());
+    let mut data = batch(&[1, 2], ColumnData::Missing);
+    data.selection = Some(vec![0]);
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![0]));
+    Query::parse("error", 0).unwrap().filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![]));
+}
+
+#[test]
+fn unsupported_or_incomplete_syntax_is_not_silently_ignored() {
+    for input in [
+        "",
+        "| limit 1",
+        "err*",
+        "level:error",
+        "a OR b",
+        "NOT a",
+        "-error",
+        "(error)",
+        r#"{env=~"prod.*"}"#,
+        r#"{app="a", app="b"}"#,
+        r#"{app="a",}"#,
+        "{app=prod}",
+        r#"{app="a"}error"#,
+        r#""unclosed"#,
+        r#""foo"bar"#,
+        "_time:0m",
+        "_time:1w",
+        "_time:1m _time:1h",
+        "_time:9223372036854775807d",
+        "_time:[bad, time]",
+        "_time:[2026-12-18T01:00:00Z,2026-12-18T00:00:00Z]",
+        "* | stats",
+        "* | limit",
+        "* | limit -1",
+        "* | limit 1 | limit 2",
+        "* | limit 1 extra",
+    ] {
+        assert!(Query::parse(input, 0).is_err(), "accepted {input:?}");
+    }
+    assert!(Query::parse("_time:1s", i64::MIN).is_err());
+}
+
+#[test]
+fn ndjson_preserves_types_and_omits_only_missing_fields() {
+    use ScalarValue::*;
+    let labels = StreamLabels::from([
+        ("env".into(), "prod".into()),
+        ("app".into(), "checkout".into()),
+    ]);
+    let mut data = batch(&[0, i64::MAX], text(&["other", "a\n\"b\""]));
+    data.selection = Some(vec![1]);
+    for (name, value) in [
+        ("empty", Utf8(String::new())),
+        ("absent", Missing),
+        ("null", Null),
+        ("ok", Bool(false)),
+        ("latency", Float64(1.25)),
+        ("count", Int64(i64::MIN)),
+    ] {
+        data.columns.push(NamedColumn {
+            name: name.into(),
+            presence: None,
+            data: ColumnData::Constant(value),
+        });
+    }
+    let line = render_row(&data, 1, &labels).unwrap();
+    assert_eq!(line.last(), Some(&b'\n'));
+    assert!(!line[..line.len() - 1].contains(&b'\n'));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&line).unwrap(),
+        json!({
+            "_time": i64::MAX, "_stream": r#"{app="checkout",env="prod"}"#, "_msg": "a\n\"b\"",
+            "empty": "", "null": null, "ok": false, "latency": 1.25, "count": i64::MIN,
+        })
+    );
+    assert!(render_row(&data, 2, &labels).is_err());
+}
