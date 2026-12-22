@@ -32,6 +32,11 @@ perf.data.old
 *~
 user_pasted_clipboard_long_content_as_file_*
 
+# 内置 Web UI 前端依赖与构建中间产物
+/ui/node_modules/
+/ui/dist/
+/ui/.vite/
+
 # 操作系统生成文件
 .DS_Store
 ._*
