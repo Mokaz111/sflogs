@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, Bytes};
@@ -9,7 +10,7 @@ use sf_codec::{MAX_BYTES, decode_frame, encode_frame, read_varint};
 
 use crate::{FileMeta, PartMeta};
 
-const HEADER: usize = 24;
+pub const HEADER: usize = 24;
 pub const INDEX: &str = "index.bin";
 pub const META_INDEX: &str = "metaindex.bin";
 pub const NAMES: &str = "column_names.bin";
@@ -18,6 +19,7 @@ pub const TIME: &str = "timestamps.bin";
 pub const HEADERS: &str = "columns_header.bin";
 pub const OFFSETS: &str = "columns_header_index.bin";
 pub const MESSAGES: &str = "message_values.bin";
+const MESSAGE_BLOOM: &str = "message_bloom.bin";
 
 pub fn file_names(shards: u8) -> Vec<String> {
     let mut names = [
@@ -29,7 +31,7 @@ pub fn file_names(shards: u8) -> Vec<String> {
         HEADERS,
         OFFSETS,
         MESSAGES,
-        "message_bloom.bin",
+        MESSAGE_BLOOM,
     ]
     .map(String::from)
     .to_vec();
@@ -45,6 +47,14 @@ pub fn value_file(id: u32, shard: u8) -> String {
         MESSAGES.into()
     } else {
         format!("values.bin.{shard}")
+    }
+}
+
+pub fn bloom_file(id: u32, shard: u8) -> String {
+    if id == 0 {
+        MESSAGE_BLOOM.into()
+    } else {
+        format!("bloom.bin.{shard}")
     }
 }
 
@@ -89,10 +99,32 @@ impl RangeReader for File {
     }
 }
 
+/// One path indirection per day. A query can continue opening files after
+/// retention atomically moved the entire day to the reclamation directory.
+#[derive(Debug, Default)]
+pub struct PartitionDir(RwLock<PathBuf>);
+
+impl PartitionDir {
+    pub fn new(path: &Path) -> Self {
+        Self(RwLock::new(path.to_owned()))
+    }
+
+    pub fn retire(&self, target: &Path) -> Result<()> {
+        let mut dir = self.0.write().unwrap();
+        std::fs::rename(&*dir, target)?;
+        *dir = target.to_owned();
+        Ok(())
+    }
+
+    pub fn with_path<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        f(&self.0.read().unwrap())
+    }
+}
+
 #[derive(Debug)]
 pub enum Storage {
     Memory(BTreeMap<String, Bytes>),
-    Disk(PathBuf),
+    Disk(Arc<PartitionDir>, PathBuf),
 }
 
 impl Storage {
@@ -100,18 +132,18 @@ impl Storage {
     pub fn reader(&self, name: &str) -> Result<Box<dyn RangeReader>> {
         Ok(match self {
             Self::Memory(files) => Box::new(files.get(name).context("unknown part file")?.clone()),
-            Self::Disk(dir) => {
-                Box::new(File::open(dir.join(name)).with_context(|| name.to_owned())?)
-            }
+            Self::Disk(dir, relative) => Box::new(
+                dir.with_path(|path| File::open(path.join(relative).join(name)))
+                    .with_context(|| name.to_owned())?,
+            ),
         })
     }
 
     pub fn validate_files(&self, meta: &PartMeta) -> Result<()> {
-        if let Self::Disk(dir) = self {
+        if let Self::Disk(dir, relative) = self {
             for (name, expected) in &meta.files {
                 let actual = dir
-                    .join(name)
-                    .symlink_metadata()
+                    .with_path(|path| path.join(relative).join(name).symlink_metadata())
                     .with_context(|| name.clone())?;
                 ensure!(
                     actual.is_file() && actual.len() == expected.size,

@@ -69,7 +69,7 @@
 - `metaindex.bin` 列表条目：`min_stream:u64, max_stream:u64, min_ts:i64, max_ts:i64, index:Range`。范围两端均含。`index.bin` 每帧目标约 64 KiB，列表条目：`stream:u64, rows:u32, min_ts:i64, max_ts:i64, timestamps:Range, headers:Range, header_index:Range`。按 `(stream,min_ts)` 升序。
 - `timestamps.bin` 每 Block 一帧时间载荷。`columns_header_index.bin` 每 Block 一帧按 ID 升序的 `(id:u32, offset:u32)` 列表，offset 相对对应 `columns_header.bin` **解压后**的列表帧起点，指向条目长度字段。
 - `columns_header.bin` 每 Block 一帧列表。条目为 `后续字节数:u32, id:u32, tag:u8, physical_type:u8, null_count:u32, values:Range, bloom:Range, values_crc:u32, bloom_crc:u32`，随后到条目末尾为零个或多个 `(type:u8, length:u32, bytes)`。TLV 1/2 为 min/max（用常量单值格式），3 为完整 Constant 字段载荷；未知 TLV 跳过。物理类型沿用常量类型号，IPv4 为 9；CRC 复制对应帧头的 CRC，不存在为 0。
-- 值范围指向 `message_values.bin` 或 `values.bin.N` 的单个字段载荷帧；Bloom 范围指向同通道的 `message_bloom.bin` 或 `bloom.bin.N`。M1 的 Bloom 文件均为零字节，范围与 CRC 均为 0。`metadata.json` 等 JSON 文件不使用二进制帧。
+- 值范围指向 `message_values.bin` 或 `values.bin.N` 的单个字段载荷帧；Bloom 范围指向同通道的 `message_bloom.bin` 或 `bloom.bin.N`。没有 Bloom 时范围与 CRC 均为 0。M2 的 Bloom 载荷以 `SFBL` 开头，含版本、哈希个数、Unicode 版本、对应值帧 CRC、分块位图和 CRC32C，外面仍套 Native 帧。常量列、低基数字典列、纯数值列，以及超过该列压缩体积 30% 的过滤器都不写 Bloom。Bloom 阴性只用于跳过 Block，查询仍读取 `_msg` 精验。`metadata.json` 等 JSON 文件不使用二进制帧。
 
 ## 清单和发布
 
@@ -82,9 +82,9 @@
 {"format_version":1,"parts":["0000000000000001"],"crc32c":359557497}
 ```
 
-- `streams` 为当日从 1 开始的连续 `u64` 十进制键到标签对象（字符串到字符串）的双射。按标签名排序；`_stream` 输出 `{k="值",...}`，值用 JSON 引号及转义。ID 不能跨日比较。允许已分配但暂未被引用的 ID，重启后不重新分配给其他标签。此处为最小可恢复字典，不是倒排索引。
-- `parts` 为唯一可见的数据 Part ID 数组，不得重复；已发布目录名为 16 位小写十六进制。两份清单的 `crc32c:u32` 分别只覆盖紧凑 `streams` 对象、紧凑 `parts` 数组。
-- `datadb/<id>/metadata.json` 的字段及 CRC 计算顺序为：`format_version:u16=1, id:非空字符串, rows:u64, blocks:u64, raw_bytes:u64, compressed_bytes:u64, min_ts:i64, max_ts:i64, max_wal_lsn:u64, streams:对象, num_shards:u8, files:对象, metadata_crc32c:u32`。`streams` 只包含此 Part 引用的 ID，允许不连续，必须与分区对应项相同。`max_wal_lsn` 在 M1 为 0。`raw_bytes` 为接入时规范化行长度之和；`compressed_bytes` 只计 `files` 中的二进制文件，含帧头，**不是**主存储分母。
+- M1 的 `indexdb/parts.json` 使用 `streams`：当日从 1 开始的连续 `u64` 十进制键到标签对象的双射。启动仍读取这种清单。M2 发布后改为与数据清单相同的 `parts` 数组，每个索引 Part 目录含 `metadata.json`、`items.bin` 和 `index.bin`。`streams` 为当日标签双射。按标签名排序；`_stream` 输出 `{k="值",...}`，值用 JSON 引号及转义。ID 不能跨日比较。允许已分配但暂未被引用的 ID，重启后不重新分配给其他标签。
+- `parts` 为唯一可见的 Part ID 数组，不得重复；已发布目录名为 16 位小写十六进制。清单的 `crc32c:u32` 覆盖紧凑 `streams` 对象或紧凑 `parts` 数组。
+- `datadb/<id>/metadata.json` 的字段及 CRC 计算顺序为：`format_version:u16=1, id:非空字符串, rows:u64, blocks:u64, raw_bytes:u64, compressed_bytes:u64, min_ts:i64, max_ts:i64, max_wal_lsn:u64, streams:对象, num_shards:u8, files:对象, metadata_crc32c:u32`。`streams` 只包含此 Part 引用的 ID，允许不连续，必须与分区对应项相同。`max_wal_lsn` 是该 Part 覆盖的最大 WAL LSN。`raw_bytes` 为接入时规范化行长度之和；`compressed_bytes` 只计 `files` 中的二进制文件，含帧头，**不是**主存储分母。
 - `files` 恰好列出前述 9 个固定文件和从 0 到 `num_shards-1` 的值、Bloom 文件对（1..128 对）。每项按 `size:u64, crc32c:u32` 排列，CRC 覆盖整个文件的磁盘字节，空文件为 0。`metadata_crc32c` 覆盖自身置零后的整个紧凑元数据。
 - 紧凑序列化为无空白、无尾换行的 UTF-8 JSON。结构按上述次序，Stream ID 按数值升序，其余映射按原始 UTF-8 键升序。整数十进制无前导零；字符串仅转义双引号、反斜线及 U+0000..001F（有短转义用 `\b\f\n\r\t`，其余 `\u00xx` 小写）。磁盘 JSON 可排版，校验时还原紧凑形式。
 - 新分区先建立空数据清单。**先**将标签清单写临时文件、同步、原子改名并同步父目录；**再**将每个 Part 的文件及临时目录同步，改名进 `datadb` 并同步目录，最后以同样方式替换数据清单，切换内存快照。启动只加载清单，校验成功才清除未引用的 Part。清单损坏、已有 Part 却无数据清单、Part ID 或日期不符、引用缺失或标签不符时拒绝启动。

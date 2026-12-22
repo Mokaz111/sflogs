@@ -1,0 +1,16 @@
+[package]
+name = "sf-wal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crc32c.workspace = true
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+serde.workspace = true
+serde_json.workspace = true
+sf-types.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

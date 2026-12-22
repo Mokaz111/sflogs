@@ -12,6 +12,7 @@ roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sf-codec.workspace = true
+sf-index.workspace = true
 sf-types.workspace = true
 
 [dev-dependencies]
