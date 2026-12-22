@@ -27,6 +27,21 @@ use std::sync::{
 };
 use time::OffsetDateTime;
 
+#[derive(Clone, Debug, Default)]
+pub struct Overview {
+    pub partitions: u64,
+    pub memory_parts: u64,
+    pub disk_parts: u64,
+    pub small_parts: u64,
+    pub big_parts: u64,
+    pub raw_bytes: u64,
+    pub disk_bytes: u64,
+    pub streams: u64,
+    pub wal_lsn: u64,
+    pub ingest_memory: u64,
+    pub ingest_budget: u64,
+}
+
 pub type DayKey = String;
 pub type PartId = String;
 pub type StreamMatcher = (String, String);
@@ -222,6 +237,37 @@ impl Storage {
 
     pub fn ingest_budget(&self) -> u64 {
         self.ingest_budget.load(Ordering::Acquire)
+    }
+
+    pub fn wal_lsn(&self) -> u64 {
+        self.wal.as_ref().map(Wal::last_lsn).unwrap_or(0)
+    }
+
+    pub fn overview(&self) -> Overview {
+        let ingest_memory = self.ingest_memory();
+        let days = self.days.read().unwrap();
+        let mut overview = Overview {
+            partitions: days.len() as u64,
+            wal_lsn: self.wal_lsn(),
+            ingest_memory,
+            ingest_budget: self.ingest_budget(),
+            ..Overview::default()
+        };
+        for day in days.values() {
+            overview.memory_parts += day.memory.len() as u64;
+            for part in day.memory.iter().chain(&day.disk) {
+                overview.raw_bytes += part.meta.raw_bytes;
+                overview.disk_bytes += part.meta.compressed_bytes;
+                if part.meta.compressed_bytes < 64 << 20 {
+                    overview.small_parts += 1;
+                } else {
+                    overview.big_parts += 1;
+                }
+            }
+            overview.disk_parts += day.disk.len() as u64;
+            overview.streams += day.streams.len() as u64;
+        }
+        overview
     }
 
     pub fn ingest_memory(&self) -> u64 {

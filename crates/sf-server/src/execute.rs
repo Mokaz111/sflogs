@@ -97,14 +97,18 @@ impl QueryNodeExecutor for Storage {
     }
 }
 
-pub fn materialize(stream: BatchStream<'_>, plan: &Query) -> Result<Vec<sf_query::Row>> {
+pub fn collect_rows(stream: BatchStream<'_>) -> Result<Vec<sf_query::Row>> {
     let mut rows = Vec::new();
     for item in stream {
         let (batch, labels) = item?;
         rows.extend(batch_rows(&batch, &labels));
         ensure!(rows.len() <= 1_000_000, "query memory budget exceeded");
     }
-    apply_pipes(rows, &plan.pipes)
+    Ok(rows)
+}
+
+pub fn materialize(stream: BatchStream<'_>, plan: &Query) -> Result<Vec<sf_query::Row>> {
+    apply_pipes(collect_rows(stream)?, &plan.pipes)
 }
 
 pub fn count_hits(stream: BatchStream<'_>, step_ns: i64) -> Result<Vec<(i64, u64)>> {

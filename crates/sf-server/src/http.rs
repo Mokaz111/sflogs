@@ -19,13 +19,13 @@ use tokio_stream::wrappers::ReceiverStream;
 type Failure = (StatusCode, String);
 type Output = Result<Bytes, std::io::Error>;
 
-fn busy(_: ()) -> Failure {
+pub fn busy(_: ()) -> Failure {
     (StatusCode::TOO_MANY_REQUESTS, "worker queue full".into())
 }
-fn bad(e: impl std::fmt::Display) -> Failure {
+pub fn bad(e: impl std::fmt::Display) -> Failure {
     (StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
-fn internal(e: anyhow::Error) -> Failure {
+pub fn internal(e: anyhow::Error) -> Failure {
     let text = format!("{e:#}");
     if text.contains("ingest memory budget") || text.contains("disk high water mark") {
         return (StatusCode::TOO_MANY_REQUESTS, text);
@@ -33,7 +33,7 @@ fn internal(e: anyhow::Error) -> Failure {
     eprintln!("storage error: {e:#}");
     (StatusCode::INTERNAL_SERVER_ERROR, "storage error".into())
 }
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -109,9 +109,24 @@ async fn ingest_rows(
     app.ingest
         .run(move || {
             let rows = parse().map_err(bad)?;
-            if app.storage.insert(rows).map_err(internal)? {
+            let count = rows.len() as u64;
+            let bytes: u64 = rows.iter().map(|row| row.raw_bytes).sum();
+            let live_rows = rows.clone();
+            if app.storage.insert(rows).map_err(|error| {
+                app.metrics
+                    .ingest_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                internal(error)
+            })? {
                 app.storage.freeze().map_err(internal)?;
             }
+            app.live.lock().unwrap().push_records(&live_rows);
+            app.metrics
+                .ingest_rows
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            app.metrics
+                .ingest_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             Ok(StatusCode::NO_CONTENT)
         })
         .await
@@ -138,12 +153,14 @@ pub async fn compact(State(app): State<App>) -> Result<StatusCode, Failure> {
 
 #[derive(Deserialize, Default)]
 pub struct Params {
-    query: Option<String>,
-    start: Option<String>,
-    end: Option<String>,
-    limit: Option<usize>,
-    step: Option<String>,
-    id: Option<String>,
+    pub query: Option<String>,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub limit: Option<usize>,
+    pub step: Option<String>,
+    pub id: Option<String>,
+    pub field: Option<String>,
+    pub format: Option<String>,
 }
 
 fn stream(app: &App, plan: Plan, tx: &mpsc::Sender<Output>, stats: &mut QueryStats) -> Result<()> {
@@ -241,7 +258,15 @@ pub async fn query(
         if let Err(error) = stream(&app, plan, &tx, &mut stats) {
             let _ = tx.blocking_send(Err(std::io::Error::other(error)));
         }
-        stats_app.remember(stats);
+        stats_app.remember(stats.clone());
+        stats_app
+            .metrics
+            .query_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        stats_app.metrics.query_nanos.fetch_add(
+            stats.elapsed_ms.saturating_mul(1_000_000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     })
     .map_err(busy)?;
     // Report pre-stream errors with an HTTP error; late errors abort the
@@ -328,7 +353,7 @@ impl ContextBad<String> for Option<String> {
     }
 }
 
-fn parse_step(input: &str) -> anyhow::Result<i64> {
+pub fn parse_step(input: &str) -> anyhow::Result<i64> {
     if let Ok(ns) = input.parse::<i64>() {
         anyhow::ensure!(ns > 0, "hits step must be positive");
         return Ok(ns);

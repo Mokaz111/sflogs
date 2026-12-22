@@ -1,11 +1,12 @@
 # sflogs
 
-面向日志的 Rust 列式存储引擎。当前实现[架构路线图](docs/architecture.md)的 M3：LogsQL 管道、Loki/OTLP 接入与内嵌查询 UI。六场景主存储压缩门槛尚未通过，见[分场景实测](docs/m3.md)。
+面向日志的 Rust 列式存储引擎。当前实现[架构路线图](docs/architecture.md)的 M4：Facets、Live Tail、Stats 图、节点状态、Prometheus 指标与可选 Parquet 导出。六场景主存储压缩门槛尚未通过，见[分场景实测](docs/m4.md)。
 
 - `crates/sf-types`：日志、列批、字典与缺失/空值语义。
 - `crates/sf-codec`：纯 Rust、无文件 IO 的[Native V1 块与列编码](docs/native-v1.md)。`encode_column` 和 `encode_timestamps` 生成逻辑载荷，`encode_frame` 负责 zstd 与 CRC32C。
 - `crates/sf-ingest`、`crates/sf-query`：JSON Lines / Loki / OTLP 归一化、LogsQL 过滤与 15 个管道、列批精确过滤与 NDJSON 输出。
 - `crates/sf-ui`：内嵌查询页，默认编进 `sflogs`；`--no-default-features` 可关掉。
+- `crates/sf-export`：受控 Parquet 导出。默认 `sflogs` 不链接它；`--features parquet-export` 打开 CLI 与 HTTP 导出。
 - `crates/sf-wal`、`crates/sf-index`：四级 WAL 与崩溃重放、按天 Stream 倒排、自适应 Token Bloom。
 - `crates/sf-format`、`crates/sf-storage`：内存/磁盘 Native Part、分片列式缓冲、原子发布、合并、按天保留和重启恢复。
 - `crates/sf-server`：`sflogs` HTTP 服务。默认只监听本机，未提供鉴权。
@@ -56,5 +57,7 @@ curl -fsS -X POST http://127.0.0.1:9428/internal/force_flush
 - POST `/insert/opentelemetry/v1/logs` 与 `/v1/logs`：OTLP HTTP/JSON。
 - GET/POST `/select/logsql/query`：URL 或表单参数 `query`（默认 `*`）、`start`、`end`、`limit`。支持时间、Stream 等值/正则、词项/短语/前缀、字段过滤，以及 `fields`、`delete`、`rename`、`copy`、`filter`、`sort`、`limit`、`offset`、`unpack_json`、`extract`、`format`、`stats`、`uniq`、`first`/`last`、`math`。无阻塞管道时仍流式返回。
 - GET/POST `/select/logsql/hits`：按 `step`（默认 `1m`）返回命中计数。
-- GET `/ui`、`/select/ui`：查询栏、直方图、按 Stream 与表格视图。
+- GET/POST `/select/logsql/field_names`、`field_values`、`streams`、`stats_query`、`stats_query_range`、`tail`、`export`
+- GET `/api/v1/status`、`/metrics`
+- GET `/ui`、`/select/ui`：查询栏、直方图、Facets、Live Tail、Stats、按 Stream 与表格视图。
 - 返回 NDJSON，`_time` 是有符号纳秒整数（请勿用双精度数解析），`_stream` 是排序后的标签串。Missing 省略键，`null`、`""` 分别保留。HTTP 队列满返回 429。
