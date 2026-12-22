@@ -60,8 +60,8 @@ fn record(case: &str, i: i64, rng: &mut Random) -> Value {
         }
         "entropy" => {
             let mut data = [0; 256];
-            for chunk in data.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&rng.next().to_le_bytes());
+            for chunk in data.as_chunks_mut::<8>().0 {
+                *chunk = rng.next().to_le_bytes();
             }
             let payload = if i % 2 == 0 {
                 BASE64_STANDARD.encode(data)
