@@ -1,0 +1,27 @@
+{{- $vector := .Values.vector | default dict -}}
+{{- $defaultConfig := $vector.customConfigName | default "vector-sflogs-config" -}}
+{{- $existing := $vector.existingConfigMaps | default list -}}
+{{- if and (or $vector.enabled $vector.customConfigNamespace) (has $defaultConfig $existing) }}
+{{- $config := deepCopy ($vector.customConfig | default dict) -}}
+{{- $port := int .Values.service.port -}}
+{{- range $sinkName, $sinkConfig := ($config.sinks | default dict) }}
+  {{- if and $sinkConfig (eq $sinkConfig.type "elasticsearch") }}
+    {{- if or (not $sinkConfig.endpoints) (kindIs "string" $sinkConfig.endpoints) }}
+      {{- $url := printf "http://%s:%d/insert/elasticsearch" (include "sflogs.fullname" $) $port }}
+      {{- $_ := set $sinkConfig "endpoints" (list $url) }}
+      {{- $_ := set $config.sinks $sinkName $sinkConfig }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $ns := $vector.customConfigNamespace | default .Release.Namespace }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $defaultConfig }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "sflogs.labels" . | nindent 4 }}
+data:
+  {{ include "sflogs.fullname" . }}-vector.yaml: |
+{{ tpl (toYaml $config) . | indent 4 }}
+{{- end }}

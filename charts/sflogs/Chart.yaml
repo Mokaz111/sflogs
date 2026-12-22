@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sflogs
+description: sflogs log storage with a Vector log collector
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

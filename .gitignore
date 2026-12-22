@@ -11,6 +11,8 @@
 /victoria-logs-data/
 /bench-results/
 *.wal
+*.tgz
+/dist/
 *.parquet
 *.tmp
 *.log

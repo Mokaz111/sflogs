@@ -1,0 +1,71 @@
+image:
+  repository: sflogs
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 9428
+
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: ""
+
+streamFields: kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name
+wal: group_commit
+retentionDays: 7
+flushInterval: 5
+
+resources: {}
+
+vector:
+  enabled: true
+  image:
+    repository: timberio/vector
+    tag: "0.64.0-debian"
+    pullPolicy: IfNotPresent
+  dataDir: /vector-data-dir
+  args:
+    - -w
+    - --config-dir
+    - /etc/vector/
+  resources: {}
+  existingConfigMaps:
+    - vector-sflogs-config
+  customConfigNamespace: ""
+  customConfigName: vector-sflogs-config
+  customConfig:
+    data_dir: /vector-data-dir
+    sources:
+      kubernetes:
+        type: kubernetes_logs
+    transforms:
+      parse:
+        type: remap
+        inputs: [kubernetes]
+        source: |
+          parsed, err = parse_json(.message)
+          if err == null && is_object(parsed) {
+            . = merge(., object!(parsed))
+          }
+    sinks:
+      sflogs:
+        type: elasticsearch
+        inputs: [parse]
+        mode: bulk
+        api_version: v8
+        compression: zstd
+        query:
+          _msg_field: message,msg,_msg,log
+          _time_field: timestamp
+          _stream_fields: kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name
+        request:
+          headers:
+            VL-Time-Field: timestamp
+            VL-Stream-Fields: kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name
+            VL-Msg-Field: message,msg,_msg,log
+            AccountID: "0"
+            ProjectID: "0"
