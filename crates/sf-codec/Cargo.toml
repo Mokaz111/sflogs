@@ -1,0 +1,10 @@
+[package]
+name = "sf-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sf-types.workspace = true
+crc32c.workspace = true
+zstd-native.workspace = true

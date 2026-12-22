@@ -1,0 +1,21 @@
+[package]
+name = "sf-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+base64.workspace = true
+zstd-native.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+sf-codec.workspace = true
+sf-types.workspace = true
+
+[[bench]]
+name = "columns"
+path = "columns.rs"
+harness = false
