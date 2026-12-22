@@ -127,7 +127,7 @@ def check_parts(root):
     leftovers = list((root / "tmp").iterdir())
     if leftovers:
         raise RuntimeError("unclean tmp", leftovers)
-    for day in (root / "partitions").iterdir():
+    for day in (root / "tenants" / "0" / "0" / "partitions").iterdir():
         for db in (day / "indexdb", day / "datadb"):
             parts = json.loads((db / "parts.json").read_bytes())["parts"]
             actual = {p.name for p in db.iterdir() if p.is_dir()}

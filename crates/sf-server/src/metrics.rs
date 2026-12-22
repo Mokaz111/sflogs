@@ -59,6 +59,10 @@ impl Metrics {
             "# TYPE sf_indexdb_streams_total gauge\nsf_indexdb_streams_total {}\n",
             overview.streams
         ));
+        out.push_str(&format!(
+            "# TYPE sf_tenants gauge\nsf_tenants {}\n",
+            overview.tenants
+        ));
         out
     }
 }

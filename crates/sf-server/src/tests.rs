@@ -115,7 +115,7 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
             query: query_pool,
             next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            live: Arc::new(std::sync::Mutex::new(live::LiveLog::default())),
+            live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
             metrics: Arc::new(metrics::Metrics::default()),
         });
         if !restart {
@@ -223,7 +223,7 @@ async fn facets_stats_status_metrics_and_export() -> Result<()> {
         query: query_pool,
         next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-        live: Arc::new(std::sync::Mutex::new(live::LiveLog::default())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
         metrics: Arc::new(metrics::Metrics::default()),
     });
     send(
@@ -318,7 +318,7 @@ async fn live_tail_follows_sequence_and_stops_when_dropped() -> Result<()> {
         query: query_pool,
         next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-        live: Arc::new(std::sync::Mutex::new(live::LiveLog::default())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
         metrics: Arc::new(metrics::Metrics::default()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -375,5 +375,232 @@ async fn live_tail_follows_sequence_and_stops_when_dropped() -> Result<()> {
     let _ = server.await;
     drop(readers);
     drop(writers);
+    Ok(())
+}
+
+async fn send_tenant(
+    router: &Router,
+    path: &str,
+    body: &str,
+    account: &str,
+    project: &str,
+    expected: StatusCode,
+) -> Vec<Value> {
+    let mut request = Request::post(path).header("_stream_fields", "app,host");
+    if !account.is_empty() {
+        request = request.header("AccountID", account);
+    }
+    if !project.is_empty() {
+        request = request.header("ProjectID", project);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+    if !expected.is_success() {
+        return vec![];
+    }
+    bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn tenants_isolate_ingest_query_facets_export_and_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let make = |storage| {
+        let (ingest, writers) = Pool::new("ingest", 2).unwrap();
+        let (query_pool, readers) = Pool::new("query", 2).unwrap();
+        (
+            router(App {
+                storage,
+                stream_fields: vec!["app".into(), "host".into()],
+                ingest,
+                query: query_pool,
+                next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+                metrics: Arc::new(metrics::Metrics::default()),
+            }),
+            writers,
+            readers,
+        )
+    };
+    let (app, writers, readers) = make(Arc::new(Storage::open(dir.path(), 2)?));
+    let row = r#"{"_time":1797552000000000001,"app":"cart","host":"a","_msg":"one"}"#;
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        row,
+        "1",
+        "0",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        r#"{"_time":1797552000000000002,"app":"cart","host":"a","_msg":"two"}"#,
+        "2",
+        "0",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    send_tenant(
+        &app,
+        "/insert/loki/api/v1/push",
+        r#"{"streams":[{"stream":{"app":"cart","host":"a"},"values":[["1797552000000000003","loki-one"]]}]}"#,
+        "1",
+        "0",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    send_tenant(
+        &app,
+        "/insert/opentelemetry/v1/logs",
+        r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"app","value":{"stringValue":"cart"}},{"key":"host","value":{"stringValue":"a"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1797552000000000004","body":{"stringValue":"otlp-two"}}]}]}]}"#,
+        "2",
+        "0",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        row,
+        "abc",
+        "0",
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        row,
+        "1",
+        "-1",
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let left = send_tenant(
+        &app,
+        "/select/logsql/query",
+        "query=*",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    let right = send_tenant(
+        &app,
+        "/select/logsql/query",
+        "query=*",
+        "2",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    let default = send_tenant(
+        &app,
+        "/select/logsql/query",
+        "query=*",
+        "",
+        "",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(left.len(), 2);
+    assert_eq!(right.len(), 2);
+    assert!(default.is_empty());
+    assert!(left.iter().any(|row| row["_msg"] == "one"));
+    assert!(left.iter().any(|row| row["_msg"] == "loki-one"));
+    assert!(right.iter().any(|row| row["_msg"] == "two"));
+    assert!(right.iter().any(|row| row["_msg"] == "otlp-two"));
+    let streams = send_tenant(
+        &app,
+        "/select/logsql/streams",
+        "query=*",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(streams[0]["values"].as_array().unwrap().len(), 1);
+    let names = send_tenant(
+        &app,
+        "/select/logsql/field_names",
+        "query=*",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        names[0]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "_msg")
+    );
+    let hits = send_tenant(
+        &app,
+        "/select/logsql/hits",
+        "query=*&step=1h",
+        "2",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    let hit_count: u64 = hits[0]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(hit_count, 2);
+    let export = send_tenant(
+        &app,
+        "/select/logsql/export",
+        "query=*&format=jsonl",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(export.len(), 2);
+    send(&app, "/internal/force_flush", "", StatusCode::NO_CONTENT).await;
+    drop(app);
+    readers.join();
+    writers.join();
+    let (app, writers, readers) = make(Arc::new(Storage::open(dir.path(), 2)?));
+    let left = send_tenant(
+        &app,
+        "/select/logsql/query",
+        "query=*",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    let right = send_tenant(
+        &app,
+        "/select/logsql/query",
+        "query=*",
+        "2",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(left.len(), 2);
+    assert_eq!(right.len(), 2);
+    drop(app);
+    readers.join();
+    writers.join();
     Ok(())
 }

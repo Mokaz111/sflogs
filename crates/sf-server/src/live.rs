@@ -1,7 +1,7 @@
 use crate::execute::{QueryContext, QueryNodeExecutor, collect_rows};
 use anyhow::Result;
 use sf_query::{Query, Row, render_fields};
-use sf_types::{InputRecord, ScalarValue};
+use sf_types::{InputRecord, ScalarValue, TenantId};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -94,15 +94,38 @@ pub fn render_event(event: &LiveEvent) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn snapshot_rows(app: &crate::App, plan: &Query) -> Result<Vec<Row>> {
+pub fn snapshot_rows(app: &crate::App, tenant: TenantId, plan: &Query) -> Result<Vec<Row>> {
     let ctx = QueryContext {
+        tenant,
         deadline: Instant::now() + Duration::from_secs(30),
         cancelled: &|| false,
     };
     collect_rows(app.storage.execute_plan(plan, &ctx)?)
 }
 
-pub type SharedLive = std::sync::Arc<Mutex<LiveLog>>;
+#[derive(Default)]
+pub struct LiveHub {
+    logs: BTreeMap<TenantId, LiveLog>,
+}
+
+impl LiveHub {
+    pub fn push_records(&mut self, tenant: TenantId, rows: &[InputRecord]) {
+        self.logs.entry(tenant).or_default().push_records(rows);
+    }
+
+    pub fn latest(&self, tenant: TenantId) -> u64 {
+        self.logs.get(&tenant).map(LiveLog::latest).unwrap_or(0)
+    }
+
+    pub fn after(&self, tenant: TenantId, seq: u64) -> Vec<LiveEvent> {
+        self.logs
+            .get(&tenant)
+            .map(|log| log.after(seq))
+            .unwrap_or_default()
+    }
+}
+
+pub type SharedLive = std::sync::Arc<Mutex<LiveHub>>;
 
 pub fn field_counts(
     rows: &[Row],

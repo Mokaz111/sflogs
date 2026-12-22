@@ -1,6 +1,6 @@
 # sflogs
 
-面向日志的 Rust 列式存储引擎。当前实现[架构路线图](docs/architecture.md)的 M4：Facets、Live Tail、Stats 图、节点状态、Prometheus 指标与可选 Parquet 导出。六场景主存储压缩门槛尚未通过，见[分场景实测](docs/m4.md)。
+面向日志的 Rust 列式存储引擎。当前实现[架构路线图](docs/architecture.md)的 M4，并加上单机 `(AccountID, ProjectID)` 租户隔离。Facets、Live Tail、Stats 图、节点状态、Prometheus 指标与可选 Parquet 导出仍可用。六场景主存储压缩门槛尚未通过，见[分场景实测](docs/m4.md)。
 
 - `crates/sf-types`：日志、列批、字典与缺失/空值语义。
 - `crates/sf-codec`：纯 Rust、无文件 IO 的[Native V1 块与列编码](docs/native-v1.md)。`encode_column` 和 `encode_timestamps` 生成逻辑载荷，`encode_frame` 负责 zstd 与 CRC32C。
@@ -60,4 +60,5 @@ curl -fsS -X POST http://127.0.0.1:9428/internal/force_flush
 - GET/POST `/select/logsql/field_names`、`field_values`、`streams`、`stats_query`、`stats_query_range`、`tail`、`export`
 - GET `/api/v1/status`、`/metrics`
 - GET `/ui`、`/select/ui`：查询栏、直方图、Facets、Live Tail、Stats、按 Stream 与表格视图。
+- 写入和查询读取请求头 `AccountID`、`ProjectID`（大小写不敏感）。缺省为 `0`，两个都缺省时租户是 `0:0`。非法值返回 400，不会改写成 `0`。租户 ID 不写入日志字段。进程内没有登录或 RBAC；没有代理时，界面可以改这两个值。数据目录为 `tenants/<AccountID>/<ProjectID>/partitions/YYYYMMDD`。旧的 `partitions/` 在启动时迁到 `0:0`，顶层 `format_version` 升为 `2`。
 - 返回 NDJSON，`_time` 是有符号纳秒整数（请勿用双精度数解析），`_stream` 是排序后的标签串。Missing 省略键，`null`、`""` 分别保留。HTTP 队列满返回 429。

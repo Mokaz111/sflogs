@@ -2,10 +2,11 @@ use anyhow::{Context, Result, ensure};
 use sf_format::{PartScanner, PushdownPredicate};
 use sf_query::{Query, apply_pipes, batch_rows};
 use sf_storage::{Catalog, Storage, StreamCatalog};
-use sf_types::{ColumnBatch, StreamLabels};
+use sf_types::{ColumnBatch, StreamLabels, TenantId};
 use std::time::Instant;
 
 pub struct QueryContext<'a> {
+    pub tenant: TenantId,
     pub deadline: Instant,
     pub cancelled: &'a dyn Fn() -> bool,
 }
@@ -26,7 +27,7 @@ impl QueryNodeExecutor for Storage {
         plan: &'a Query,
         ctx: &'a QueryContext<'a>,
     ) -> Result<BatchStream<'a>> {
-        let snapshot = self.snapshot(plan.range)?;
+        let snapshot = self.snapshot_tenant(ctx.tenant, plan.range)?;
         let matchers: Vec<_> = plan
             .labels
             .iter()

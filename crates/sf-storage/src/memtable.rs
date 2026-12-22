@@ -1,4 +1,4 @@
-use sf_types::{InputRecord, LogRecord, ScalarValue, StreamLabels};
+use sf_types::{InputRecord, LogRecord, ScalarValue, StreamLabels, TenantId};
 use std::collections::BTreeMap;
 
 /// Keep only occupied cells. New field names never cause a backfill of
@@ -10,14 +10,16 @@ pub(super) struct Memtable {
     labels: Vec<StreamLabels>,
     sizes: Vec<u64>,
     lsns: Vec<u64>,
+    tenants: Vec<TenantId>,
     columns: BTreeMap<String, Vec<(usize, ScalarValue)>>,
     pub bytes: u64,
 }
 
 impl Memtable {
-    pub fn push(&mut self, input: InputRecord, lsn: u64) {
+    pub fn push(&mut self, input: InputRecord, lsn: u64, tenant: TenantId) {
         let row = self.timestamps.len();
         self.lsns.push(lsn);
+        self.tenants.push(tenant);
         self.timestamps.push(input.record.timestamp);
         self.messages.push(input.record.message);
         self.labels.push(input.labels);
@@ -28,7 +30,7 @@ impl Memtable {
         }
     }
 
-    pub fn into_rows(self) -> impl Iterator<Item = (InputRecord, u64)> {
+    pub fn into_rows(self) -> impl Iterator<Item = (TenantId, InputRecord, u64)> {
         let mut rows: Vec<_> = self
             .timestamps
             .into_iter()
@@ -51,6 +53,10 @@ impl Memtable {
                 rows[row].record.fields.insert(key.clone(), value);
             }
         }
-        rows.into_iter().zip(self.lsns)
+        self.tenants
+            .into_iter()
+            .zip(rows)
+            .zip(self.lsns)
+            .map(|((tenant, row), lsn)| (tenant, row, lsn))
     }
 }

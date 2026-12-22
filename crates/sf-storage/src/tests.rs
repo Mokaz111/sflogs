@@ -97,7 +97,7 @@ fn invalid_manifest_or_missing_mapping_fails_closed() -> Result<()> {
     db.insert(vec![row(1, "svc")])?;
     db.flush()?;
     drop(db);
-    let day = dir.path().join("partitions/19700101");
+    let day = dir.path().join("tenants/0/0/partitions/19700101");
     let parts = day.join("datadb/parts.json");
     let original = fs::read(&parts)?;
     let mut m: serde_json::Value = serde_json::from_slice(&original)?;
@@ -210,6 +210,80 @@ fn compaction_and_retention_keep_live_rows() -> Result<()> {
     db.retain()?;
     let snap = db.snapshot(TimeRange::ALL)?;
     assert!(snap.iter().all(|day| day.day != "19700101"));
-    assert!(!dir.path().join("partitions/19700101").exists());
+    assert!(!dir.path().join("tenants/0/0/partitions/19700101").exists());
+    Ok(())
+}
+
+#[test]
+fn tenants_isolate_identical_stream_labels() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Storage::open(dir.path(), 2)?;
+    let a = TenantId {
+        account: 1,
+        project: 0,
+    };
+    let b = TenantId {
+        account: 2,
+        project: 0,
+    };
+    db.insert_tenant(a, vec![row(1, "cart")])?;
+    db.insert_tenant(b, vec![row(1, "cart")])?;
+    db.flush()?;
+    let left = db.snapshot_tenant(a, TimeRange::ALL)?;
+    let right = db.snapshot_tenant(b, TimeRange::ALL)?;
+    let none = db.snapshot(TimeRange::ALL)?;
+    assert_eq!(left[0].parts.iter().map(|p| p.meta.rows).sum::<u64>(), 1);
+    assert_eq!(right[0].parts.iter().map(|p| p.meta.rows).sum::<u64>(), 1);
+    assert!(none.is_empty());
+    assert_eq!(
+        left[0].streams.get_stream_labels(1)?,
+        Some(row(1, "cart").labels)
+    );
+    assert_eq!(
+        right[0].streams.get_stream_labels(1)?,
+        Some(row(1, "cart").labels)
+    );
+    drop(db);
+    let db = Storage::open(dir.path(), 1)?;
+    assert_eq!(
+        db.snapshot_tenant(a, TimeRange::ALL)?[0]
+            .parts
+            .iter()
+            .map(|p| p.meta.rows)
+            .sum::<u64>(),
+        1
+    );
+    assert_eq!(
+        db.snapshot_tenant(b, TimeRange::ALL)?[0]
+            .parts
+            .iter()
+            .map(|p| p.meta.rows)
+            .sum::<u64>(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn migrate_legacy_partitions_to_default_tenant() -> Result<()> {
+    let dir = tempdir()?;
+    {
+        let db = Storage::open(dir.path(), 1)?;
+        db.insert(vec![row(1, "cart")])?;
+        db.flush()?;
+    }
+    let legacy = dir.path().join("partitions");
+    fs::rename(dir.path().join("tenants/0/0/partitions"), &legacy)?;
+    fs::remove_dir_all(dir.path().join("tenants"))?;
+    fs::write(dir.path().join("format_version"), b"1")?;
+    let db = Storage::open(dir.path(), 1)?;
+    let snap = db.snapshot(TimeRange::ALL)?;
+    assert_eq!(snap[0].parts.iter().map(|p| p.meta.rows).sum::<u64>(), 1);
+    assert!(dir.path().join("tenants/0/0/partitions/19700101").is_dir());
+    assert!(!dir.path().join("partitions").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("format_version"))?.trim(),
+        "2"
+    );
     Ok(())
 }

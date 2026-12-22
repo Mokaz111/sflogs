@@ -31,6 +31,8 @@
   <header>
     <h1>sflogs</h1>
     <form id="q">
+      <input name="account" value="0" inputmode="numeric" aria-label="AccountID" title="AccountID" style="width:5.5em">
+      <input name="project" value="0" inputmode="numeric" aria-label="ProjectID" title="ProjectID" style="width:5.5em">
       <input name="query" value="*" aria-label="LogsQL">
       <select name="range" aria-label="时间范围">
         <option value="5m">5m</option>
@@ -93,6 +95,13 @@
         row._time_text = timeText(line);
         return row;
       });
+    }
+
+    function tenantHeaders() {
+      return {
+        AccountID: form.account.value.trim() || "0",
+        ProjectID: form.project.value.trim() || "0",
+      };
     }
 
     function fullQuery() {
@@ -174,8 +183,8 @@
     async function loadFacets(full) {
       const body = new URLSearchParams({ query: full });
       const [names, streams] = await Promise.all([
-        fetch("/select/logsql/field_names", { method: "POST", body }),
-        fetch("/select/logsql/streams", { method: "POST", body }),
+        fetch("/select/logsql/field_names", { method: "POST", headers: tenantHeaders(), body }),
+        fetch("/select/logsql/streams", { method: "POST", headers: tenantHeaders(), body }),
       ]);
       const nameJson = names.ok ? await names.json() : { values: [] };
       const streamJson = streams.ok ? await streams.json() : { values: [] };
@@ -190,6 +199,7 @@
         button.onclick = async () => {
           const values = await fetch("/select/logsql/field_values", {
             method: "POST",
+            headers: tenantHeaders(),
             body: new URLSearchParams({ query: full, field: item.name, limit: "8" }),
           });
           const json = values.ok ? await values.json() : { values: [] };
@@ -213,11 +223,11 @@
       const stats = query.includes("| stats");
       status.textContent = "查询中…";
       const body = new URLSearchParams({ query: full, limit: "1000" });
-      const logs = await fetch(stats ? "/select/logsql/stats_query" : "/select/logsql/query", { method: "POST", body });
+      const logs = await fetch(stats ? "/select/logsql/stats_query" : "/select/logsql/query", { method: "POST", headers: tenantHeaders(), body });
       if (!logs.ok) throw new Error(await logs.text());
       const queryId = logs.headers.get("x-query-id");
       rows = parseRows(await logs.text());
-      const hits = await fetch("/select/logsql/hits", { method: "POST", body: new URLSearchParams({ query: full, step: "1m" }) });
+      const hits = await fetch("/select/logsql/hits", { method: "POST", headers: tenantHeaders(), body: new URLSearchParams({ query: full, step: "1m" }) });
       const hitJson = hits.ok ? await hits.json() : { hits: [] };
       drawHist(hist, hitJson.hits || [], "count");
       if (stats) {
@@ -225,6 +235,7 @@
         chart.hidden = false;
         const range = await fetch("/select/logsql/stats_query_range", {
           method: "POST",
+          headers: tenantHeaders(),
           body: new URLSearchParams({ query: full, step: "1m" }),
         });
         const text = range.ok ? await range.text() : "";
@@ -266,6 +277,7 @@
       status.textContent = "Live Tail 中…";
       const response = await fetch("/select/logsql/tail", {
         method: "POST",
+        headers: tenantHeaders(),
         body: new URLSearchParams({ query: fullQuery() }),
         signal: tailAbort.signal,
       });
@@ -295,6 +307,7 @@
     async function download(format) {
       const response = await fetch("/select/logsql/export", {
         method: "POST",
+        headers: tenantHeaders(),
         body: new URLSearchParams({ query: fullQuery(), format }),
       });
       if (!response.ok) throw new Error(await response.text());

@@ -143,10 +143,12 @@ fn export_cli(args: impl Iterator<Item = String>) -> Result<()> {
     let mut to = None::<String>;
     let mut out = "dump.parquet".to_owned();
     let mut format = "parquet".to_owned();
+    let mut account = 0u32;
+    let mut project = 0u32;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!(
-                "sflogs export [--data-dir PATH] [--from TIME] [--to TIME] [--query LOGSQL] [--out PATH] [--format parquet|jsonl|csv]"
+                "sflogs export [--data-dir PATH] [--from TIME] [--to TIME] [--query LOGSQL] [--out PATH] [--format parquet|jsonl|csv] [--account-id N] [--project-id N]"
             );
             return Ok(());
         }
@@ -160,6 +162,8 @@ fn export_cli(args: impl Iterator<Item = String>) -> Result<()> {
             "--query" => query = value,
             "--out" => out = value,
             "--format" => format = value,
+            "--account-id" => account = value.parse()?,
+            "--project-id" => project = value.parse()?,
             _ => bail!("unknown flag {flag}"),
         }
     }
@@ -174,6 +178,7 @@ fn export_cli(args: impl Iterator<Item = String>) -> Result<()> {
     plan.pipes.clear();
     plan.limit = None;
     let ctx = execute::QueryContext {
+        tenant: sf_types::TenantId { account, project },
         deadline: std::time::Instant::now() + Duration::from_secs(30),
         cancelled: &|| false,
     };
@@ -238,7 +243,7 @@ fn main() -> Result<()> {
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!(
-                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N] [--max-ingest-memory BYTES]\nsflogs export [--data-dir PATH] [--from TIME] [--to TIME] [--query LOGSQL] [--out PATH] [--format parquet|jsonl|csv]"
+                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N] [--max-ingest-memory BYTES]\nsflogs export [--data-dir PATH] [--from TIME] [--to TIME] [--query LOGSQL] [--out PATH] [--format parquet|jsonl|csv] [--account-id N] [--project-id N]"
             );
             return Ok(());
         }
@@ -275,7 +280,7 @@ fn main() -> Result<()> {
         query,
         next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         stats: Arc::new(Mutex::new(VecDeque::new())),
-        live: Arc::new(Mutex::new(live::LiveLog::default())),
+        live: Arc::new(Mutex::new(live::LiveHub::default())),
         metrics: Arc::new(metrics::Metrics::default()),
     };
     let runtime = tokio::runtime::Runtime::new()?;

@@ -3,7 +3,7 @@
 
 use super::payload;
 use anyhow::{Context, Result, bail, ensure};
-use sf_types::InputRecord;
+use sf_types::{InputRecord, TenantId};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -48,12 +48,18 @@ pub(super) fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     Ok(out)
 }
 
-fn encode_record(lsn: u64, rows: &[InputRecord]) -> Result<Vec<u8>> {
-    let (codec, payload) = payload::encode(rows)?;
+const FLAG_TENANT: u8 = 1;
+
+fn encode_record(lsn: u64, tenant: TenantId, rows: &[InputRecord]) -> Result<Vec<u8>> {
+    let (codec, body) = payload::encode(rows)?;
+    let mut payload = Vec::with_capacity(8 + body.len());
+    payload.extend(tenant.account.to_le_bytes());
+    payload.extend(tenant.project.to_le_bytes());
+    payload.extend(body);
     ensure!(payload.len() <= MAX_PAYLOAD, "WAL batch too large");
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend(MAGIC);
-    out.push(0);
+    out.push(FLAG_TENANT);
     out.push(codec);
     out.extend(lsn.to_le_bytes());
     out.extend((payload.len() as u32).to_le_bytes());
@@ -63,15 +69,31 @@ fn encode_record(lsn: u64, rows: &[InputRecord]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_header(header: &[u8; HEADER]) -> Result<(u8, u64, usize, u32)> {
+fn decode_header(header: &[u8; HEADER]) -> Result<(u8, u8, u64, usize, u32)> {
     ensure!(header[..2] == MAGIC, "invalid WAL magic");
-    ensure!(header[2] == 0, "unsupported WAL flags");
+    ensure!(
+        header[2] == 0 || header[2] == FLAG_TENANT,
+        "unsupported WAL flags"
+    );
+    let flags = header[2];
     let codec = header[3];
     let lsn = u64::from_le_bytes(header[4..12].try_into()?);
     let len = u32::from_le_bytes(header[12..16].try_into()?) as usize;
     let crc = u32::from_le_bytes(header[16..20].try_into()?);
     ensure!(len <= MAX_PAYLOAD, "WAL payload too large");
-    Ok((codec, lsn, len, crc))
+    Ok((flags, codec, lsn, len, crc))
+}
+
+fn decode_payload(flags: u8, codec: u8, payload: &[u8]) -> Result<(TenantId, Vec<InputRecord>)> {
+    if flags == 0 {
+        return Ok((TenantId::DEFAULT, payload::decode(codec, payload)?));
+    }
+    ensure!(payload.len() >= 8, "short WAL tenant");
+    let tenant = TenantId {
+        account: u32::from_le_bytes(payload[..4].try_into()?),
+        project: u32::from_le_bytes(payload[4..8].try_into()?),
+    };
+    Ok((tenant, payload::decode(codec, &payload[8..])?))
 }
 
 pub(super) struct Segment {
@@ -102,8 +124,8 @@ impl Segment {
         })
     }
 
-    pub fn append(&mut self, lsn: u64, rows: &[InputRecord]) -> Result<()> {
-        let record = encode_record(lsn, rows)?;
+    pub fn append(&mut self, lsn: u64, tenant: TenantId, rows: &[InputRecord]) -> Result<()> {
+        let record = encode_record(lsn, tenant, rows)?;
         self.file.write_all(&record)?;
         self.size += record.len() as u64;
         self.max_lsn = lsn;
@@ -122,7 +144,7 @@ pub(super) fn replay_segment(
     mut prev_lsn: u64,
     checkpoint: u64,
     first_segment: bool,
-    replay: &mut impl FnMut(u64, Vec<InputRecord>) -> Result<()>,
+    replay: &mut impl FnMut(u64, TenantId, Vec<InputRecord>) -> Result<()>,
 ) -> Result<u64> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -139,7 +161,7 @@ pub(super) fn replay_segment(
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut header)?;
         let decoded = decode_header(&header);
-        let Ok((codec, lsn, payload_len, expected)) = decoded else {
+        let Ok((flags, codec, lsn, payload_len, expected)) = decoded else {
             ensure!(last, "corrupt WAL header in the middle of the log");
             truncate(path, offset)?;
             break;
@@ -167,9 +189,9 @@ pub(super) fn replay_segment(
         prev_lsn = lsn;
         max_lsn = lsn;
         if lsn > checkpoint {
-            let rows = payload::decode(codec, &payload)
+            let (tenant, rows) = decode_payload(flags, codec, &payload)
                 .with_context(|| format!("decode WAL LSN {lsn}"))?;
-            replay(lsn, rows)?;
+            replay(lsn, tenant, rows)?;
         }
         offset += record_len;
     }

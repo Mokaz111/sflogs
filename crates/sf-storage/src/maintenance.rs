@@ -1,4 +1,5 @@
-use super::{Catalog, Day, Storage, day_key};
+use super::{Catalog, Day, PartKey, Storage, day_key};
+use crate::catalog::partition_dir;
 use anyhow::{Context, Result, ensure};
 use sf_format::{NativePart, PartScanner, PushdownPredicate};
 use sf_types::{ColumnBatch, InputRecord, LogRecord, ScalarValue};
@@ -57,7 +58,7 @@ impl Storage {
             .read()
             .unwrap()
             .keys()
-            .filter(|key| key.as_str() < cutoff.as_str())
+            .filter(|key| key.1.as_str() < cutoff.as_str())
             .cloned()
             .collect();
         for key in expired {
@@ -72,7 +73,7 @@ impl Storage {
         self.retain()
     }
 
-    fn compact_day(&self, key: &str, force: bool) -> Result<()> {
+    fn compact_day(&self, key: &PartKey, force: bool) -> Result<()> {
         let parts = {
             let days = self.days.read().unwrap();
             let Some(day) = days.get(key) else {
@@ -106,12 +107,12 @@ impl Storage {
             day.next_id
         };
         let part = NativePart::build_logged(format!("{next_id:016x}"), &rows, max_lsn)?;
-        let dir = self.root.join("partitions").join(key);
+        let dir = partition_dir(&self.root, key.0, &key.1);
         let data = dir.join("datadb");
-        let tmp = self
-            .root
-            .join("tmp")
-            .join(format!("{key}-{}", part.meta.id));
+        let tmp = self.root.join("tmp").join(format!(
+            "{}-{}-{}-{}",
+            key.0.account, key.0.project, key.1, part.meta.id
+        ));
         if tmp.exists() {
             fs::remove_dir_all(&tmp)?;
         }
@@ -126,18 +127,21 @@ impl Storage {
         fs::rename(&tmp, data.join(&part.meta.id))?;
         crate::catalog::sync_dir(&data)?;
         let removed = small.iter().map(|part| part.meta.id.clone()).collect();
-        self.commit_part(key.to_owned(), vec![part.meta.clone()], removed)?;
+        self.commit_part(key.0, key.1.clone(), vec![part.meta.clone()], removed)?;
         Ok(())
     }
 
-    fn retire_day(&self, key: &str) -> Result<()> {
+    fn retire_day(&self, key: &PartKey) -> Result<()> {
         let day = {
             let mut days = self.days.write().unwrap();
             days.remove(key).context("unknown day")?
         };
         let trash = self.root.join("trash");
         crate::catalog::make_dir(&trash)?;
-        let target = trash.join(format!("{key}-{}", day.next_id));
+        let target = trash.join(format!(
+            "{}-{}-{}-{}",
+            key.0.account, key.0.project, key.1, day.next_id
+        ));
         day.dir.retire(&target)?;
         self.retired.lock().unwrap().push(Retired {
             dir: day.dir,

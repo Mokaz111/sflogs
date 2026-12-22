@@ -73,7 +73,7 @@
 
 ## 清单和发布
 
-顶层 `format_version` 内容为 `1`。分区为 `partitions/YYYYMMDD`（UTC）。以下 JSON 项均必填，不接受未知版本和未知结构字段。整数必须精确解码，不能经浮点数中转。下列示例是[独立样本](../crates/sf-storage/tests/reference.json)中的两份清单，依次为 `indexdb/parts.json` 和 `datadb/parts.json`：
+顶层 `format_version` 内容为 `2`。分区位于 `tenants/<AccountID>/<ProjectID>/partitions/YYYYMMDD`（UTC）。Native Part 与分区清单的 `format_version` 仍为 `1`。以下 JSON 项均必填，不接受未知版本和未知结构字段。整数必须精确解码，不能经浮点数中转。下列示例是[独立样本](../crates/sf-storage/tests/reference.json)中的两份清单，依次为 `indexdb/parts.json` 和 `datadb/parts.json`：
 
 ```json
 {"format_version":1,"streams":{"1":{}},"crc32c":3900014788}

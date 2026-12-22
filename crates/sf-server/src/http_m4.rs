@@ -4,10 +4,11 @@ use crate::{App, http};
 use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sf_ingest::parse_timestamp;
 use sf_query::{Pipe, Query as Plan, apply_pipes, render_fields};
+use sf_types::TenantId;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -41,13 +42,17 @@ fn parse_plan(url: &http::Params, body: &Bytes) -> Result<(Plan, http::Params), 
     Ok((plan, form))
 }
 
-async fn load_rows(app: App, mut plan: Plan) -> Result<Vec<sf_query::Row>, Failure> {
+async fn load_rows(
+    app: App,
+    tenant: TenantId,
+    mut plan: Plan,
+) -> Result<Vec<sf_query::Row>, Failure> {
     plan.pipes.clear();
     plan.limit = None;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let pool = app.query.clone();
     pool.submit(move || {
-        let _ = tx.send(snapshot_rows(&app, &plan));
+        let _ = tx.send(snapshot_rows(&app, tenant, &plan));
     })
     .map_err(http::busy)?;
     rx.await
@@ -58,10 +63,12 @@ async fn load_rows(app: App, mut plan: Plan) -> Result<Vec<sf_query::Row>, Failu
 pub async fn field_names(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, _) = parse_plan(&url, &body)?;
-    let rows = load_rows(app, plan).await?;
+    let rows = load_rows(app, tenant, plan).await?;
     let (names, _) = field_counts(&rows);
     let values: Vec<_> = names
         .into_iter()
@@ -73,8 +80,10 @@ pub async fn field_names(
 pub async fn field_values(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, form) = parse_plan(&url, &body)?;
     let field = form
         .field
@@ -82,7 +91,7 @@ pub async fn field_values(
         .or(url.field.clone())
         .ok_or_else(|| http::bad("missing field"))?;
     let limit = form.limit.or(url.limit).unwrap_or(20);
-    let rows = load_rows(app, plan).await?;
+    let rows = load_rows(app, tenant, plan).await?;
     let (_, values) = field_counts(&rows);
     let mut items: Vec<_> = values
         .get(&field)
@@ -102,10 +111,12 @@ pub async fn field_values(
 pub async fn streams(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, _) = parse_plan(&url, &body)?;
-    let rows = load_rows(app, plan).await?;
+    let rows = load_rows(app, tenant, plan).await?;
     let mut counts = BTreeMap::<String, u64>::new();
     for row in rows {
         *counts
@@ -122,13 +133,16 @@ pub async fn streams(
 pub async fn stats_query(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, _) = parse_plan(&url, &body)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.query
         .submit(move || {
             let ctx = QueryContext {
+                tenant,
                 deadline: Instant::now() + Duration::from_secs(30),
                 cancelled: &|| false,
             };
@@ -153,13 +167,15 @@ pub async fn stats_query(
 pub async fn stats_query_range(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, form) = parse_plan(&url, &body)?;
     let step =
         http::parse_step(form.step.or(url.step).as_deref().unwrap_or("1m")).map_err(http::bad)?;
     let pipes = plan.pipes.clone();
-    let rows = load_rows(app.clone(), plan).await?;
+    let rows = load_rows(app.clone(), tenant, plan).await?;
     let has_stats = pipes.iter().any(|pipe| matches!(pipe, Pipe::Stats { .. }));
     if !has_stats {
         let mut buckets = BTreeMap::<i64, u64>::new();
@@ -197,8 +213,10 @@ pub async fn stats_query_range(
 pub async fn tail(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, _) = parse_plan(&url, &body)?;
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let live = app.live.clone();
@@ -207,10 +225,10 @@ pub async fn tail(
         .spawn(move || {
             // Short snapshot of the bounded ring, then follow by sequence.
             // A pure time cursor cannot distinguish same-nanosecond rows.
-            let start = live.lock().unwrap().latest().saturating_sub(128);
+            let start = live.lock().unwrap().latest(tenant).saturating_sub(128);
             let mut seq = start;
             while !tx.is_closed() {
-                let events = live.lock().unwrap().after(seq);
+                let events = live.lock().unwrap().after(tenant, seq);
                 for event in events {
                     seq = event.seq;
                     if !matches(&plan, &event.row) {
@@ -254,6 +272,7 @@ pub async fn status(State(app): State<App>) -> impl IntoResponse {
         "wal_lsn": overview.wal_lsn,
         "ingest_memory": overview.ingest_memory,
         "ingest_budget": overview.ingest_budget,
+        "tenants": overview.tenants,
     }))
 }
 
@@ -267,15 +286,17 @@ pub async fn metrics(State(app): State<App>) -> impl IntoResponse {
 pub async fn export(
     State(app): State<App>,
     Query(url): Query<http::Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = http::parse_tenant(&headers)?;
     let (plan, form) = parse_plan(&url, &body)?;
     let format = form
         .format
         .clone()
         .or(url.format.clone())
         .unwrap_or_else(|| "jsonl".into());
-    let rows = load_rows(app, plan).await?;
+    let rows = load_rows(app, tenant, plan).await?;
     match format.as_str() {
         "jsonl" => {
             let mut out = Vec::new();

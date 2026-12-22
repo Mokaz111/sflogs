@@ -7,7 +7,7 @@ mod segment;
 use anyhow::{Context, Result, ensure};
 use segment::{SEGMENT_LIMIT, Segment, list_segments, replay_segment, scan_max_lsn};
 use serde::{Deserialize, Serialize};
-use sf_types::InputRecord;
+use sf_types::{InputRecord, TenantId};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ impl Wal {
         dir: &Path,
         mode: Mode,
         floor: u64,
-        mut replay: impl FnMut(u64, Vec<InputRecord>) -> Result<()>,
+        mut replay: impl FnMut(u64, TenantId, Vec<InputRecord>) -> Result<()>,
     ) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let checkpoint = read_checkpoint(dir)?;
@@ -137,7 +137,7 @@ impl Wal {
         Ok(wal)
     }
 
-    pub fn append(&self, rows: &[InputRecord]) -> Result<u64> {
+    pub fn append(&self, tenant: TenantId, rows: &[InputRecord]) -> Result<u64> {
         if rows.is_empty() {
             return Ok(self.last_lsn());
         }
@@ -151,7 +151,7 @@ impl Wal {
         let written = {
             let segment = inner.segment.as_mut().context("WAL segment missing")?;
             let before = segment.size;
-            segment.append(lsn, rows)?;
+            segment.append(lsn, tenant, rows)?;
             segment.size - before
         };
         inner.unsynced_bytes += written;
@@ -329,9 +329,9 @@ mod tests {
         let dir = tempdir()?;
         let wal_dir = dir.path().join("wal");
         {
-            let wal = Wal::open(&wal_dir, Mode::GroupCommit, 0, |_, _| Ok(()))?;
-            assert_eq!(wal.append(&[row("a")])?, 1);
-            assert_eq!(wal.append(&[row("b")])?, 2);
+            let wal = Wal::open(&wal_dir, Mode::GroupCommit, 0, |_, _, _| Ok(()))?;
+            assert_eq!(wal.append(TenantId::DEFAULT, &[row("a")])?, 1);
+            assert_eq!(wal.append(TenantId::DEFAULT, &[row("b")])?, 2);
             wal.checkpoint(1)?;
         }
         let segment = wal_dir.join("0000000000000001.wal");
@@ -339,12 +339,13 @@ mod tests {
         bytes.extend_from_slice(b"torn");
         fs::write(&segment, bytes)?;
         let mut seen = Vec::new();
-        let wal = Wal::open(&wal_dir, Mode::GroupCommit, 0, |lsn, rows| {
+        let wal = Wal::open(&wal_dir, Mode::GroupCommit, 0, |lsn, tenant, rows| {
+            assert_eq!(tenant, TenantId::DEFAULT);
             seen.push((lsn, rows[0].record.message.clone()));
             Ok(())
         })?;
         assert_eq!(seen, vec![(2, "b".into())]);
-        assert_eq!(wal.append(&[row("c")])?, 3);
+        assert_eq!(wal.append(TenantId::DEFAULT, &[row("c")])?, 3);
         Ok(())
     }
 
@@ -353,15 +354,36 @@ mod tests {
         let dir = tempdir()?;
         let wal_dir = dir.path().join("wal");
         {
-            let wal = Wal::open(&wal_dir, Mode::Sync, 0, |_, _| Ok(()))?;
-            wal.append(&[row("keep")])?;
+            let wal = Wal::open(&wal_dir, Mode::Sync, 0, |_, _, _| Ok(()))?;
+            wal.append(TenantId::DEFAULT, &[row("keep")])?;
         }
         let mut seen = Vec::new();
-        Wal::open(&wal_dir, Mode::Sync, 9, |lsn, _| {
+        Wal::open(&wal_dir, Mode::Sync, 9, |lsn, _, _| {
             seen.push(lsn);
             Ok(())
         })?;
         assert_eq!(seen, vec![1]);
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_survives_reopen() -> Result<()> {
+        let dir = tempdir()?;
+        let wal_dir = dir.path().join("wal");
+        let tenant = TenantId {
+            account: 1,
+            project: 2,
+        };
+        {
+            let wal = Wal::open(&wal_dir, Mode::Sync, 0, |_, _, _| Ok(()))?;
+            wal.append(tenant, &[row("keep")])?;
+        }
+        let mut seen = Vec::new();
+        Wal::open(&wal_dir, Mode::Sync, 0, |_, got, rows| {
+            seen.push((got, rows[0].record.message.clone()));
+            Ok(())
+        })?;
+        assert_eq!(seen, vec![(tenant, "keep".into())]);
         Ok(())
     }
 }
