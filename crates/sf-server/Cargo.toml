@@ -1,0 +1,27 @@
+[package]
+name = "sf-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sflogs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_urlencoded.workspace = true
+sf-format.workspace = true
+sf-ingest.workspace = true
+sf-query.workspace = true
+sf-storage.workspace = true
+sf-types.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5.3", features = ["util"] }
