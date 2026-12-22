@@ -192,16 +192,38 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
         {
             let ui = app
                 .clone()
-                .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+                .oneshot(Request::get("/select").body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(ui.status(), StatusCode::OK);
+            let slash = app
+                .clone()
+                .oneshot(Request::get("/select/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(slash.status(), StatusCode::OK);
             let alias = app
+                .clone()
+                .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(alias.status(), StatusCode::OK);
+            let legacy = app
                 .clone()
                 .oneshot(Request::get("/select/ui").body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(alias.status(), StatusCode::OK);
+            assert_eq!(legacy.status(), StatusCode::OK);
+            let query = app
+                .clone()
+                .oneshot(
+                    Request::get("/select/logsql/query?query=*")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(query.status(), StatusCode::OK);
             assert!(sf_ui::asset_bytes() <= 1 << 20);
         }
         drop(app);

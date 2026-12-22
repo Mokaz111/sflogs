@@ -34,7 +34,7 @@
   - 可靠性：4 级可配置 WAL、原子 `parts.json` 发布、崩溃恢复与孤儿清理、内存/磁盘背压；
   - 合并与清理：三级合并（In-memory → Small → Big）、IO 限速、按天 O(1) 过期删除；
   - 查询：LogsQL 核心过滤 + 15 个高频管道算子 + 流式向量化执行；
-  - 内置 Web UI：单二进制内嵌轻量查询界面（`/ui`、`/select/ui`，对标 VictoriaLogs `vmui`），支持 LogsQL 交互检索、日志趋势直方图、字段/Stream 浏览、Live Tail、Stats 可视化与节点状态概览；
+  - 内置 Web UI：单二进制内嵌轻量查询界面（`/select`，对标 VictoriaLogs `vmui`），支持 LogsQL 交互检索、日志趋势直方图、字段/Stream 浏览、Live Tail、Stats 可视化与节点状态概览；
   - 导出与运维：按需导出 Parquet CLI/HTTP 接口、Prometheus 指标、热配置只读查询。
 - **V1 明确不做（Out-of-Scope）**：
   - 分布式分片路由、跨节点 RPC 归并与多副本复制（属于 **V2**）；
@@ -74,14 +74,14 @@ $$\text{主存储压缩比} = \frac{\text{原始标准化日志 Payload 字节�
 ### 2.1 V1 单机总体架构
 
 ```text
-                JSON Lines / Loki / OTLP         Browser (/ui) / LogsQL API / CLI Export
+                JSON Lines / Loki / OTLP         Browser (/select) / LogsQL API / CLI Export
                            │                                       │
                            ▼                                       ▼
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
 │                                 sflogs 单进程（Rust）                                  │
 │                                                                                       │
 │  ┌──────────────────────────────┐            ┌──────────────────────────────────────┐ │
-│  │        Ingest Pipeline       │            │  Embedded Web UI (/ui) + Query Engine│ │
+│  │        Ingest Pipeline       │            │  Embedded Web UI (/select) + Query Engine│ │
 │  │  • 协议解析与字段归一化        │            │  • 内嵌 SPA 静态资源（类 vmui，零依赖）│ │
 │  │  • Stream 提取与基数防护      │            │  • LogsQL Parser → AST → LogicalPlan │ │
 │  │  • 可配置 WAL 写入与刷盘      │            │  • 7 层自顶向下裁剪（Pruner）         │ │
@@ -484,7 +484,7 @@ LogsQL Query: _time:15m {app="checkout"} level:error "payment declined" | fields
 单机模式同样追求“启动一个二进制、打开浏览器即可排障”，无需额外部署 Grafana 或独立前端服务；并且该 Web UI 在 **V1（单机）→ V2（`sflogs-select`）→ V3（`Querier`）** 全阶段零改动复用。
 
 #### 打包与体积约束
-- **单二进制静态内嵌**：前端构建产物（Vite + TypeScript + 轻量框架 Preact/React）经预压缩（gzip/brotli）后通过 `crates/sf-ui`（`rust-embed` / `include_dir`）直接编译进 `sflogs` 二进制，由同一 HTTP 端口在 `/ui`（及兼容别名 `/select/ui`）提供服务；
+- **单二进制静态内嵌**：前端构建产物（Vite + TypeScript + 轻量框架 Preact/React）经预压缩（gzip/brotli）后通过 `crates/sf-ui`（`rust-embed` / `include_dir`）直接编译进 `sflogs` 二进制，由同一 HTTP 端口在 `/select` 提供服务；`/ui` 与 `/select/ui` 仍返回同一页面；
 - **可选 Feature 裁剪**：Cargo 默认开启 `ui` Feature，边缘或纯 API 场景可通过 `--no-default-features` 关闭内嵌 UI；
 - **体积纪律**：内嵌前端静态资产总压缩体积控制在 **≤ 1 MiB**（目标 ≤ 500 KiB），避免拖累单二进制体积目标。
 
@@ -504,7 +504,7 @@ LogsQL Query: _time:15m {app="checkout"} level:error "payment declined" | fields
 
 | 接口路径 | 方法 | 用途 |
 |---|---|---|
-| `/ui`、`/select/ui` | `GET` | 内嵌 Web UI 静态资源（自动协商 `br` / `gzip` 与长缓存头） |
+| `/select` | `GET` | 内嵌 Web UI 静态资源（自动协商 `br` / `gzip` 与长缓存头）。`/ui`、`/select/ui` 仍返回同一页面 |
 | `/select/logsql/query` | `GET/POST` | 执行 LogsQL 查询，流式返回 NDJSON 结果（响应头附带裁剪统计） |
 | `/select/logsql/hits` | `GET/POST` | 返回按时间桶分段的日志命中计数，驱动直方图 |
 | `/select/logsql/stats_query` | `GET/POST` | 执行瞬时 `stats` 聚合查询，返回表格/聚合指标 |
@@ -582,7 +582,7 @@ pub trait StreamCatalog: Send + Sync {
                           ▼                                          ▼
               ┌───────────────────────┐                  ┌───────────────────────┐
               │  sflogs-ingest (无状态)│                  │  sflogs-select (无状态)│
-              │  • 协议解析与归一化     │                  │  • 内置 Web UI (/ui)  │
+              │  • 协议解析与归一化     │                  │  • 内置 Web UI (/select)  │
               │  • 按 Stream 一致性路由 │                  │  • 解析并拆分执行计划  │
               │  • 副本扇出(RF=1/2/3)  │                  │  • 并行下推至 Storage │
               │  • 节点故障本地缓冲队列 │                  │  • 流式归并/去重与取消 │
@@ -713,7 +713,7 @@ sflogs/
 | **M0：基准与格式冻结** | Workspace 骨架、`sf-types`、`sf-codec`、基准数据生成器、VictoriaLogs 同机基线报告 | 6 类基准集就绪；所有列编码单元测试与 micro-benchmark 达标；二进制格式规范定稿 |
 | **M1：单机最小闭环** | JSON Lines 写入、分片 Memtable、Native Part 读写、`parts.json` 发布、基础时间/Stream/关键词查询 | 端到端写入并查回精确一致；Golden Files 通过；主存储压缩比初步达到 **≥ 10:1** |
 | **M2：可靠性与索引完备** | 4 级 WAL + Group Commit + 崩溃恢复、按天 `indexdb`、自适应 Bloom、三级 Compaction + Retention | 随机 `kill -9` 压测连续 100 轮零数据异常；按天删除 O(1)；合并后压缩比显著提升 |
-| **M3：LogsQL、基础 Web UI 与 20:1 冲刺** | 自研向量化执行器补齐 15 个核心管道算子、Loki/OTLP 接入、内置 Web UI MVP（`/ui` 查询栏/直方图/Group-by-Stream/Table 视图）、编码精细调优与内存/IO 背压治理 | 标准结构化基准集压缩比冲击 **15:1 ~ 20:1**；含 UI 核心单二进制 ≤ 15 MiB；空载 RSS ≤ 15 MiB；P95 查询延迟达标 |
+| **M3：LogsQL、基础 Web UI 与 20:1 冲刺** | 自研向量化执行器补齐 15 个核心管道算子、Loki/OTLP 接入、内置 Web UI MVP（`/select` 查询栏/直方图/Group-by-Stream/Table 视图）、编码精细调优与内存/IO 背压治理 | 标准结构化基准集压缩比冲击 **15:1 ~ 20:1**；含 UI 核心单二进制 ≤ 15 MiB；空载 RSS ≤ 15 MiB；P95 查询延迟达标 |
 | **M4（V1 收官）：UI 增强、Parquet 导出与生产打磨** | Web UI 补齐字段/Stream Facets、Live Tail、Stats 图表与节点状态页；`sf-export`（Parquet 受控导出）；Prometheus Metrics；72h 混压稳定性验证 | 导出 Parquet 通过 DuckDB 与 Spark/Doris 双引擎校验；浏览器开箱查询与 Live Tail 稳定无泄漏 |
 | **M5（V2）：分布式存算一体集群** | 单二进制多角色（`ingest` / `storage` / `select`）、Stream 一致性分片、多副本复制与故障缓冲、两阶段查询下推与流式归并 | 3+ 节点集群线性扩展写入与查询；单 Storage 节点宕机下写入不中断、查询不降级（RF≥2） |
 | **M6（V3）：存算分离（S3 + Parquet）** | 实现远端 `Catalog` / `ParquetS3PartReader` / `RangeReader` + Sidecar Index + 事务元数据与外部 Manifest + 无状态弹性计算组 | 热数据本地低延迟写入，冷数据 S3 Parquet 可独立扩容查询计算组，并被 Doris/Spark/DuckDB 直接一致读取 |

@@ -48,7 +48,7 @@ curl -fsSG --data-urlencode 'query=_time:15m {app="cart"} error | limit 20' http
 curl -fsS -X POST http://127.0.0.1:9428/internal/force_flush
 ```
 
-浏览器打开 `http://127.0.0.1:9428/ui`。
+浏览器打开 `http://127.0.0.1:9428/select`。
 
 只应返回第一条。默认 `group_commit` 下，写入成功（204）表示该批已进入 WAL。约每秒冻结一次、默认每 5 秒落盘；可设 `--shards N`、`--flush-interval 秒数`、`--wal none|async|group_commit|sync` 和 `--retention-days N`（`0` 表示不按天删除）。`POST /internal/compact` 触发合并。
 
@@ -59,6 +59,6 @@ curl -fsS -X POST http://127.0.0.1:9428/internal/force_flush
 - GET/POST `/select/logsql/hits`：按 `step`（默认 `1m`）返回命中计数。
 - GET/POST `/select/logsql/field_names`、`field_values`、`streams`、`stats_query`、`stats_query_range`、`tail`、`export`
 - GET `/api/v1/status`、`/metrics`
-- GET `/ui`、`/select/ui`：查询栏、直方图、Facets、Live Tail、Stats、按 Stream 与表格视图。
+- GET `/select`：查询栏、直方图、Facets、Live Tail、Stats、按 Stream 与表格视图。`/select/`、`/ui`、`/select/ui` 仍返回同一页面。
 - 写入和查询读取请求头 `AccountID`、`ProjectID`（大小写不敏感）。缺省为 `0`，两个都缺省时租户是 `0:0`。非法值返回 400，不会改写成 `0`。租户 ID 不写入日志字段。进程内没有登录或 RBAC；没有代理时，界面可以改这两个值。数据目录为 `tenants/<AccountID>/<ProjectID>/partitions/YYYYMMDD`。旧的 `partitions/` 在启动时迁到 `0:0`，顶层 `format_version` 升为 `2`。
 - 返回 NDJSON，`_time` 是有符号纳秒整数（请勿用双精度数解析），`_stream` 是排序后的标签串。Missing 省略键，`null`、`""` 分别保留。HTTP 队列满返回 429。
