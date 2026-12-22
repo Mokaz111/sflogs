@@ -113,6 +113,8 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
             stream_fields: vec![],
             ingest,
             query: query_pool,
+            next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         });
         if !restart {
             send(&app, "/insert/jsonline", data, StatusCode::NO_CONTENT).await;
@@ -140,7 +142,7 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
             vec![json!({"_time":1797551999999999999i64,"app":"other",
             "_stream":"{app=\"other\"}","_msg":"error","v":"1E+04"})]
         );
-        assert_eq!(query(&app, "*").await.len(), if restart { 7 } else { 6 });
+        assert_eq!(query(&app, "*").await.len(), if restart { 9 } else { 6 });
         if !restart {
             send(&app, "/internal/force_flush", "", StatusCode::NO_CONTENT).await;
             send(
@@ -150,9 +152,56 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
                 StatusCode::NO_CONTENT,
             )
             .await;
+            send(
+                &app,
+                "/insert/loki/api/v1/push",
+                r#"{"streams":[{"stream":{"app":"loki"},"values":[["1797552000000000005","from loki"]]}]}"#,
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+            send(
+                &app,
+                "/insert/opentelemetry/v1/logs",
+                r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"app","value":{"stringValue":"otlp"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1797552000000000006","body":{"stringValue":"from otlp"}}]}]}]}"#,
+                StatusCode::NO_CONTENT,
+            )
+            .await;
             send(&app, "/internal/force_flush", "", StatusCode::NO_CONTENT).await;
         }
         assert_eq!(query(&app, "{app=\"later\"}").await[0]["v"], "-0");
+        let piped = query(&app, r#"{app="cart"} | fields _time, _msg | limit 2"#).await;
+        assert_eq!(piped.len(), 2);
+        assert!(piped[0].get("_msg").is_some());
+        assert_eq!(query(&app, "{app=\"loki\"}").await[0]["_msg"], "from loki");
+        assert_eq!(query(&app, "{app=\"otlp\"}").await[0]["_msg"], "from otlp");
+        let hits = send(
+            &app,
+            "/select/logsql/hits",
+            "query=*&step=1h",
+            StatusCode::OK,
+        )
+        .await;
+        assert!(
+            hits[0]["hits"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        #[cfg(feature = "ui")]
+        {
+            let ui = app
+                .clone()
+                .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(ui.status(), StatusCode::OK);
+            let alias = app
+                .clone()
+                .oneshot(Request::get("/select/ui").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(alias.status(), StatusCode::OK);
+            assert!(sf_ui::asset_bytes() <= 1 << 20);
+        }
         drop(app);
         readers.join();
         writers.join();

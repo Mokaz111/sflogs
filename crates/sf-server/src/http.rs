@@ -1,6 +1,6 @@
 use crate::{
-    App,
-    execute::{QueryContext, QueryNodeExecutor},
+    App, QueryStats,
+    execute::{QueryContext, QueryNodeExecutor, count_hits, materialize},
 };
 use anyhow::Result;
 use axum::{
@@ -10,8 +10,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use sf_ingest::{parse_json_lines, parse_timestamp};
-use sf_query::{Query as Plan, render_row};
+use sf_ingest::{parse_json_lines, parse_loki, parse_otlp, parse_timestamp};
+use sf_query::{Query as Plan, render_fields, render_row};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -26,6 +26,10 @@ fn bad(e: impl std::fmt::Display) -> Failure {
     (StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 fn internal(e: anyhow::Error) -> Failure {
+    let text = format!("{e:#}");
+    if text.contains("ingest memory budget") || text.contains("disk high water mark") {
+        return (StatusCode::TOO_MANY_REQUESTS, text);
+    }
     eprintln!("storage error: {e:#}");
     (StatusCode::INTERNAL_SERVER_ERROR, "storage error".into())
 }
@@ -66,10 +70,45 @@ pub async fn insert(
             .transpose()
             .map_err(bad)?)
         .map(fields)
-        .unwrap_or(app.stream_fields);
+        .unwrap_or_else(|| app.stream_fields.clone());
+    ingest_rows(app, move || {
+        parse_json_lines(&body, &stream_fields, received)
+    })
+    .await
+}
+
+pub async fn insert_loki(State(app): State<App>, body: Bytes) -> Result<StatusCode, Failure> {
+    let received = now();
+    ingest_rows(app, move || parse_loki(&body, received)).await
+}
+
+pub async fn insert_otlp(
+    State(app): State<App>,
+    Query(params): Query<InsertParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, Failure> {
+    let received = now();
+    let stream_fields = params
+        .stream_fields
+        .as_deref()
+        .or(headers
+            .get("_stream_fields")
+            .map(|v| v.to_str())
+            .transpose()
+            .map_err(bad)?)
+        .map(fields)
+        .unwrap_or_else(|| app.stream_fields.clone());
+    ingest_rows(app, move || parse_otlp(&body, &stream_fields, received)).await
+}
+
+async fn ingest_rows(
+    app: App,
+    parse: impl FnOnce() -> anyhow::Result<Vec<sf_types::InputRecord>> + Send + 'static,
+) -> Result<StatusCode, Failure> {
     app.ingest
         .run(move || {
-            let rows = parse_json_lines(&body, &stream_fields, received).map_err(bad)?;
+            let rows = parse().map_err(bad)?;
             if app.storage.insert(rows).map_err(internal)? {
                 app.storage.freeze().map_err(internal)?;
             }
@@ -103,24 +142,34 @@ pub struct Params {
     start: Option<String>,
     end: Option<String>,
     limit: Option<usize>,
+    step: Option<String>,
+    id: Option<String>,
 }
 
-fn stream(app: &App, plan: Plan, tx: &mpsc::Sender<Output>) -> Result<()> {
+fn stream(app: &App, plan: Plan, tx: &mpsc::Sender<Output>, stats: &mut QueryStats) -> Result<()> {
+    let started = Instant::now();
     let ctx = QueryContext {
         deadline: Instant::now() + Duration::from_secs(30),
         cancelled: &|| tx.is_closed(),
     };
     let mut remaining = plan.limit.unwrap_or(usize::MAX);
     if remaining == 0 {
+        stats.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(());
     }
     let mut buf = Vec::new();
-    'scan: for item in app.storage.execute_plan(&plan, &ctx)? {
-        let (batch, labels) = item?;
-        let indices = batch.selection.as_deref();
-        for index in 0..indices.map_or(batch.num_rows, <[u32]>::len) {
-            let row = indices.map_or(index, |v| v[index] as usize);
-            buf.extend(render_row(&batch, row, &labels)?);
+    let streaming = plan
+        .pipes
+        .iter()
+        .all(|pipe| matches!(pipe, sf_query::Pipe::Limit(_)));
+    if !streaming {
+        let mut rows = materialize(app.storage.execute_plan(&plan, &ctx)?, &plan)?;
+        if let Some(limit) = plan.limit {
+            rows.truncate(limit);
+        }
+        stats.rows = rows.len() as u64;
+        for row in rows {
+            buf.extend(render_fields(row.time, &row.labels, &row.fields)?);
             if buf.len() >= 65536
                 && tx
                     .blocking_send(Ok(std::mem::take(&mut buf).into()))
@@ -128,15 +177,33 @@ fn stream(app: &App, plan: Plan, tx: &mpsc::Sender<Output>) -> Result<()> {
             {
                 return Ok(());
             }
-            remaining -= 1;
-            if remaining == 0 {
-                break 'scan;
+        }
+    } else {
+        'scan: for item in app.storage.execute_plan(&plan, &ctx)? {
+            let (batch, labels) = item?;
+            let indices = batch.selection.as_deref();
+            for index in 0..indices.map_or(batch.num_rows, <[u32]>::len) {
+                let row = indices.map_or(index, |v| v[index] as usize);
+                buf.extend(render_row(&batch, row, &labels)?);
+                if buf.len() >= 65536
+                    && tx
+                        .blocking_send(Ok(std::mem::take(&mut buf).into()))
+                        .is_err()
+                {
+                    return Ok(());
+                }
+                remaining -= 1;
+                stats.rows += 1;
+                if remaining == 0 {
+                    break 'scan;
+                }
             }
         }
     }
     if !buf.is_empty() {
         let _ = tx.blocking_send(Ok(buf.into()));
     }
+    stats.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(())
 }
 
@@ -160,12 +227,21 @@ pub async fn query(
     if plan.range.start > plan.range.end {
         return Err(bad("empty time range"));
     }
+    let query_id = app.next_query_id();
     let (tx, mut rx) = mpsc::channel(4);
     let pool = app.query.clone();
+    let stats_app = app.clone();
+    let stats_id = query_id.clone();
     pool.submit(move || {
-        if let Err(error) = stream(&app, plan, &tx) {
+        let mut stats = QueryStats {
+            id: stats_id.clone(),
+            rows: 0,
+            elapsed_ms: 0,
+        };
+        if let Err(error) = stream(&app, plan, &tx, &mut stats) {
             let _ = tx.blocking_send(Err(std::io::Error::other(error)));
         }
+        stats_app.remember(stats);
     })
     .map_err(busy)?;
     // Report pre-stream errors with an HTTP error; late errors abort the
@@ -178,5 +254,94 @@ pub async fn query(
             Body::from_stream(tokio_stream::once(Ok(first)).chain(ReceiverStream::new(rx)))
         }
     };
-    Ok(([("content-type", "application/x-ndjson")], body).into_response())
+    Ok((
+        [
+            ("content-type", "application/x-ndjson"),
+            ("x-query-id", query_id.as_str()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+pub async fn hits(
+    State(app): State<App>,
+    Query(url): Query<Params>,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    let form: Params = serde_urlencoded::from_bytes(&body).map_err(bad)?;
+    let mut plan =
+        Plan::parse(form.query.or(url.query).as_deref().unwrap_or("*"), now()).map_err(bad)?;
+    plan.pipes.clear();
+    plan.limit = None;
+    if let Some(start) = form.start.or(url.start) {
+        plan.range.start = plan.range.start.max(parse_timestamp(&start).map_err(bad)?);
+    }
+    if let Some(end) = form.end.or(url.end) {
+        plan.range.end = plan.range.end.min(parse_timestamp(&end).map_err(bad)?);
+    }
+    let step = parse_step(form.step.or(url.step).as_deref().unwrap_or("1m")).map_err(bad)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pool = app.query.clone();
+    pool.submit(move || {
+        let ctx = QueryContext {
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancelled: &|| false,
+        };
+        let result = app
+            .storage
+            .execute_plan(&plan, &ctx)
+            .and_then(|stream| count_hits(stream, step));
+        let _ = tx.send(result);
+    })
+    .map_err(busy)?;
+    let buckets = rx.await.map_err(|_| busy(()))?.map_err(internal)?;
+    let hits: Vec<_> = buckets
+        .into_iter()
+        .map(|(start, count)| serde_json::json!({"start": start.to_string(), "count": count}))
+        .collect();
+    Ok(axum::Json(serde_json::json!({ "hits": hits })).into_response())
+}
+
+pub async fn query_stats(
+    State(app): State<App>,
+    Query(url): Query<Params>,
+) -> Result<Response, Failure> {
+    let id = url.id.context_bad()?;
+    let stats = app.lookup(&id).ok_or_else(|| bad("unknown query id"))?;
+    Ok(axum::Json(serde_json::json!({
+        "id": stats.id,
+        "rows": stats.rows,
+        "elapsed_ms": stats.elapsed_ms,
+    }))
+    .into_response())
+}
+
+trait ContextBad<T> {
+    fn context_bad(self) -> Result<T, Failure>;
+}
+
+impl ContextBad<String> for Option<String> {
+    fn context_bad(self) -> Result<String, Failure> {
+        self.filter(|value| !value.is_empty())
+            .ok_or_else(|| bad("missing query id"))
+    }
+}
+
+fn parse_step(input: &str) -> anyhow::Result<i64> {
+    if let Ok(ns) = input.parse::<i64>() {
+        anyhow::ensure!(ns > 0, "hits step must be positive");
+        return Ok(ns);
+    }
+    let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+    let (count, unit) = input.split_at(digits);
+    let count: i64 = count.parse()?;
+    anyhow::ensure!(count > 0, "hits step must be positive");
+    let scale = match unit {
+        "s" => 1_000_000_000,
+        "m" => 60_000_000_000,
+        "h" => 3_600_000_000_000,
+        _ => anyhow::bail!("unsupported hits step"),
+    };
+    Ok(count * scale)
 }

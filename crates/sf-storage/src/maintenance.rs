@@ -118,6 +118,11 @@ impl Storage {
         fs::create_dir(&tmp)?;
         part.write_to(&tmp)?;
         crate::catalog::sync_dir(&tmp)?;
+        // Keep compaction from saturating the disk: 100 MiB/s token pace.
+        let pace = part.meta.compressed_bytes.saturating_mul(1_000_000_000) / (100 << 20);
+        if pace > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(pace.min(2_000_000_000)));
+        }
         fs::rename(&tmp, data.join(&part.meta.id))?;
         crate::catalog::sync_dir(&data)?;
         let removed = small.iter().map(|part| part.meta.id.clone()).collect();

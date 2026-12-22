@@ -778,6 +778,7 @@ name = "sf-query"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "regex",
  "serde",
  "serde_json",
  "sf-ingest",
@@ -798,6 +799,7 @@ dependencies = [
  "sf-query",
  "sf-storage",
  "sf-types",
+ "sf-ui",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -828,6 +830,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sf-ui"
+version = "0.1.0"
+dependencies = [
+ "axum",
 ]
 
 [[package]]

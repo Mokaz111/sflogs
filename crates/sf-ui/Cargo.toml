@@ -1,0 +1,8 @@
+[package]
+name = "sf-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true

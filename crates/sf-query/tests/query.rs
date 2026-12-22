@@ -134,17 +134,9 @@ fn unsupported_or_incomplete_syntax_is_not_silently_ignored() {
     for input in [
         "",
         "| limit 1",
-        "err*",
-        "level:error",
-        "a OR b",
-        "NOT a",
-        "-error",
-        "(error)",
-        r#"{env=~"prod.*"}"#,
         r#"{app="a", app="b"}"#,
         r#"{app="a",}"#,
         "{app=prod}",
-        r#"{app="a"}error"#,
         r#""unclosed"#,
         r#""foo"bar"#,
         "_time:0m",
@@ -155,6 +147,7 @@ fn unsupported_or_incomplete_syntax_is_not_silently_ignored() {
         "_time:[2026-12-18T01:00:00Z,2026-12-18T00:00:00Z]",
         "* | stats",
         "* | limit",
+        "* | unknown 1",
         "* | limit -1",
         "* | limit 1 | limit 2",
         "* | limit 1 extra",
@@ -198,4 +191,39 @@ fn ndjson_preserves_types_and_omits_only_missing_fields() {
         })
     );
     assert!(render_row(&data, 2, &labels).is_err());
+}
+
+#[test]
+fn pipes_project_filter_and_aggregate() {
+    use sf_query::{apply_pipes, batch_rows};
+    let query = Query::parse(
+        r#"* | filter error | fields _msg, host | stats by (host) count() as n"#,
+        0,
+    )
+    .unwrap();
+    let mut data = batch(&[1, 2, 3], text(&["error one", "ok", "error two"]));
+    data.columns.push(NamedColumn {
+        name: "host".into(),
+        presence: None,
+        data: ColumnData::Constant(ScalarValue::Utf8("a".into())),
+    });
+    query.filter(&mut data).unwrap();
+    let labels = StreamLabels::new();
+    let rows = apply_pipes(batch_rows(&data, &labels), &query.pipes).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].fields["n"], ScalarValue::Int64(2));
+    assert!(Query::parse(r#"{app=~"cart|pay"} err* OR -debug"#, 0).is_ok());
+    assert!(Query::parse("*", 0).unwrap().bloom_tokens().is_empty());
+    assert_eq!(
+        Query::parse("error \"payment declined\"", 0)
+            .unwrap()
+            .bloom_tokens(),
+        ["error", "payment", "declined"]
+    );
+    assert!(
+        Query::parse("err* OR error", 0)
+            .unwrap()
+            .bloom_tokens()
+            .is_empty()
+    );
 }

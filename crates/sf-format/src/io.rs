@@ -268,7 +268,7 @@ impl Files {
     }
 
     pub fn append(&mut self, name: &str, raw: &[u8]) -> Result<(Span, u32)> {
-        let frame = encode_frame(raw, 1)?;
+        let frame = encode_frame(raw, 3)?;
         let crc = (&frame[20..]).try_get_u32_le()?;
         let file = self.0.get_mut(name).context("unknown part file")?;
         let span = Span {

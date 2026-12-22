@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use sf_format::{PartScanner, PushdownPredicate};
-use sf_query::Query;
+use sf_query::{Query, apply_pipes, batch_rows};
 use sf_storage::{Catalog, Storage, StreamCatalog};
 use sf_types::{ColumnBatch, StreamLabels};
 use std::time::Instant;
@@ -10,8 +10,6 @@ pub struct QueryContext<'a> {
     pub cancelled: &'a dyn Fn() -> bool,
 }
 
-// A batch belongs to a single (day, stream_id). Resolve the labels inside the
-// day snapshot so numeric IDs can never leak across partition boundaries.
 pub type BatchStream<'a> = Box<dyn Iterator<Item = Result<(ColumnBatch, StreamLabels)>> + 'a>;
 
 pub trait QueryNodeExecutor: Send + Sync {
@@ -34,12 +32,20 @@ impl QueryNodeExecutor for Storage {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let projection = plan.scan_columns();
         let mut work = Vec::new();
         for day in snapshot.iter() {
-            let streams = if matchers.is_empty() {
+            let streams = if matchers.is_empty() && plan.stream_regex.is_empty() {
                 None
             } else {
-                let ids = day.streams.resolve_streams(&matchers)?;
+                let mut ids = if matchers.is_empty() {
+                    day.streams.resolve_streams(&[])?
+                } else {
+                    day.streams.resolve_streams(&matchers)?
+                };
+                for (name, pattern) in &plan.stream_regex {
+                    ids &= day.streams.resolve_regex(name, pattern)?;
+                }
                 if ids.is_empty() {
                     continue;
                 }
@@ -59,12 +65,12 @@ impl QueryNodeExecutor for Storage {
                     if !tokens.is_empty() && !part.may_contain_tokens(&block, &tokens)? {
                         continue;
                     }
-                    work.push((day.streams.clone(), part.clone(), block));
+                    work.push((day.streams.clone(), part.clone(), block, projection.clone()));
                 }
             }
         }
         Ok(Box::new(work.into_iter().map(
-            move |(streams, part, loc)| {
+            move |(streams, part, loc, projection)| {
                 ensure!(
                     !(ctx.cancelled)() && Instant::now() < ctx.deadline,
                     "query cancelled or timed out"
@@ -72,12 +78,48 @@ impl QueryNodeExecutor for Storage {
                 let labels = streams
                     .get_stream_labels(loc.stream_id)?
                     .context("unknown stream")?;
-                // The M1 API returns full records. Always read _msg and recheck
-                // individual rows, even when a dictionary matched the keyword.
-                let mut batch = part.scan_block(&loc, &[])?;
-                plan.filter(&mut batch)?;
+                if !plan.matches_stream(&labels) {
+                    let mut empty = part.scan_block(&loc, &["_msg".into()])?;
+                    empty.selection = Some(Vec::new());
+                    return Ok((empty, labels));
+                }
+                // Read filter and pipe inputs, then recheck rows. Bloom and
+                // dictionaries are only negative or candidate hints.
+                let mut batch = part.scan_block(&loc, &projection)?;
+                if !batch.columns.iter().any(|column| column.name == "_msg") {
+                    let message = part.scan_block(&loc, &["_msg".into()])?;
+                    batch.columns.extend(message.columns);
+                }
+                plan.filter_with_labels(&mut batch, &labels)?;
                 Ok((batch, labels))
             },
         )))
     }
+}
+
+pub fn materialize(stream: BatchStream<'_>, plan: &Query) -> Result<Vec<sf_query::Row>> {
+    let mut rows = Vec::new();
+    for item in stream {
+        let (batch, labels) = item?;
+        rows.extend(batch_rows(&batch, &labels));
+        ensure!(rows.len() <= 1_000_000, "query memory budget exceeded");
+    }
+    apply_pipes(rows, &plan.pipes)
+}
+
+pub fn count_hits(stream: BatchStream<'_>, step_ns: i64) -> Result<Vec<(i64, u64)>> {
+    ensure!(step_ns > 0, "hits step must be positive");
+    let mut buckets = std::collections::BTreeMap::<i64, u64>::new();
+    for item in stream {
+        let (batch, _) = item?;
+        let indices: Vec<usize> = match &batch.selection {
+            Some(selection) => selection.iter().map(|row| *row as usize).collect(),
+            None => (0..batch.num_rows).collect(),
+        };
+        for row in indices {
+            let start = batch.timestamps[row].div_euclid(step_ns) * step_ns;
+            *buckets.entry(start).or_default() += 1;
+        }
+    }
+    Ok(buckets.into_iter().collect())
 }
