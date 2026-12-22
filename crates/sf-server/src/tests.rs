@@ -6,6 +6,55 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[test]
+fn mixed_fields_survive_block_and_part_boundaries() -> Result<()> {
+    use sf_format::{NativePart, PartScanner, PushdownPredicate};
+    use sf_types::ScalarValue::{Missing, Null, Utf8};
+    let input = br#"{"obj":{"v":1e+02}}
+{"obj":{"v":"ok"}}
+{"obj":{"v":-0}}
+{"obj":{"v":1.00}}
+{"obj":{"v":null}}
+{}
+{"obj":{"v":""}}
+{"obj":{"v":0.12345678901234567890123456789}}"#;
+    let records = sf_ingest::parse_json_lines(input, &[], 0)?;
+    let expected = vec![
+        Utf8("1e+02".into()),
+        Utf8("ok".into()),
+        Utf8("-0".into()),
+        Utf8("1.00".into()),
+        Null,
+        Missing,
+        Utf8("".into()),
+        Utf8("0.12345678901234567890123456789".into()),
+    ];
+    for (part_rows, force_split) in [(8, false), (8, true), (1, false)] {
+        let mut actual = Vec::new();
+        for chunk in records.chunks(part_rows) {
+            let mut rows = chunk.to_vec();
+            if force_split {
+                // Force the 2 MiB block budget without allocating large messages.
+                for row in &mut rows {
+                    row.raw_bytes = 1 << 20;
+                }
+            }
+            let part = NativePart::build("test".into(), &rows)?;
+            let dir = tempfile::tempdir()?;
+            part.write_to(dir.path())?;
+            let disk = NativePart::open(dir.path())?;
+            let blocks = disk.prune_blocks(&PushdownPredicate::default())?;
+            assert_eq!(blocks.len(), if force_split { 4 } else { 1 });
+            for loc in blocks {
+                let batch = disk.scan_block(&loc, &["obj.v".into()])?;
+                actual.extend((0..batch.num_rows).map(|i| batch.columns[0].value(i)));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
 async fn send(router: &Router, path: &str, body: &str, expected: StatusCode) -> Vec<Value> {
     let response = router
         .clone()
