@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 pub type DayKey = String;
 pub type PartId = String;
 pub type StreamMatcher = (String, String);
+const TARGET_BYTES: u64 = 16 << 20;
 
 pub fn day_key(ns: i64) -> DayKey {
     // The time crate's representable range contains every signed i64 nanosecond.
@@ -138,7 +139,7 @@ impl Storage {
         for row in rows {
             shard.push(row);
         }
-        shard.bytes >= 16 << 20
+        shard.bytes >= TARGET_BYTES
     }
 
     pub fn freeze(&self) -> Result<()> {
@@ -152,29 +153,44 @@ impl Storage {
                     .push(row);
             }
         }
-        while let Some((key, rows)) = pending.first_key_value() {
+        while let Some((key, _)) = pending.first_key_value() {
             let key = key.clone();
-            let len = rows.len();
             let rows = pending.get_mut(&key).unwrap();
-            let id = {
+            let mut next_id = {
                 let mut days = self.days.write().unwrap();
                 let day = days.entry(key.clone()).or_default();
                 let streams = Arc::make_mut(&mut day.streams);
                 for row in rows.iter_mut() {
                     row.record.stream_id = streams.assign(&row.labels);
                 }
-                format!(
-                    "{:016x}",
-                    day.next_id.checked_add(1).context("part id overflow")?
-                )
+                day.next_id
             };
             rows.sort_by_key(|row| (row.record.stream_id, row.record.timestamp));
-            let part = NativePart::build(id, rows)
-                .with_context(|| format!("freeze {len} rows for {key}"))?;
+            // Prepare a whole day's rotation before making any of it visible.
+            // On error `pending` still owns every row for the next retry.
+            let mut rest = rows.as_slice();
+            let mut parts = Vec::new();
+            while !rest.is_empty() {
+                let mut bytes = 0u64;
+                let count = rest
+                    .iter()
+                    .take_while(|r| {
+                        bytes = bytes.saturating_add(r.raw_bytes);
+                        bytes <= TARGET_BYTES
+                    })
+                    .count()
+                    .max(1);
+                let (chunk, tail) = rest.split_at(count);
+                next_id = next_id.checked_add(1).context("part id overflow")?;
+                let part = NativePart::build(format!("{next_id:016x}"), chunk)
+                    .with_context(|| format!("freeze {count} rows for {key}"))?;
+                parts.push(Arc::new(part));
+                rest = tail;
+            }
             let mut days = self.days.write().unwrap();
             let day = days.get_mut(&key).unwrap();
-            day.next_id += 1;
-            day.memory.push(Arc::new(part));
+            day.next_id = next_id;
+            day.memory.extend(parts);
             pending.remove(&key);
         }
         Ok(())

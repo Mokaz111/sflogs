@@ -1,6 +1,6 @@
-# Native V1 二进制格式（M0）
+# Native V1 二进制格式（M1）
 
-本规范补充[架构 §5](architecture.md)，是读写器的字节约定。M0 实现块封装、列和时间载荷；目录、索引文件的组装与发布由后续里程碑消费这些约定。**不直接序列化 Rust 结构体或枚举**。
+本规范补充[架构 §5](architecture.md)。M0 冻结帧、列和时间载荷；M1 冻结数据 Part、清单、统计域与跨文件规则。**不直接序列化 Rust 内存布局**。
 
 ## 基本类型与边界
 
@@ -63,10 +63,50 @@
 
 ## Part 文件间寻址约定
 
-以下为后续 Native Part 读写器的格式契约，非 M0 的存储实现。文件按[架构 §3.3、§5.2](architecture.md)命名。每个列表帧以 `u32` 条数开头，后接对应条目。跨帧按文件顺序串接。禁止用压缩文件偏移定位未压缩帧内的记录。
+文件按[架构 §3.3、§5.2](architecture.md)命名。每个列表帧以 `u32` 条数开头，后接对应条目。跨帧按文件顺序串接。禁止用压缩文件偏移定位未压缩帧内的记录。
 
 - `column_names.bin` 列表为 `(id:u32, name:S)`，按 ID 升序，0 保留给 `_msg`，`_time` 和 `_stream` 不占普通列 ID。`column_idxs.bin` 列表为 `(id:u32, shard:u8)`，普通列分片 0..127，`_msg` 走独立文件。
 - `metaindex.bin` 列表条目：`min_stream:u64, max_stream:u64, min_ts:i64, max_ts:i64, index:Range`。范围两端均含。`index.bin` 每帧目标约 64 KiB，列表条目：`stream:u64, rows:u32, min_ts:i64, max_ts:i64, timestamps:Range, headers:Range, header_index:Range`。按 `(stream,min_ts)` 升序。
 - `timestamps.bin` 每 Block 一帧时间载荷。`columns_header_index.bin` 每 Block 一帧按 ID 升序的 `(id:u32, offset:u32)` 列表，offset 相对对应 `columns_header.bin` **解压后**的列表帧起点，指向条目长度字段。
 - `columns_header.bin` 每 Block 一帧列表。条目为 `后续字节数:u32, id:u32, tag:u8, physical_type:u8, null_count:u32, values:Range, bloom:Range, values_crc:u32, bloom_crc:u32`，随后到条目末尾为零个或多个 `(type:u8, length:u32, bytes)`。TLV 1/2 为 min/max（用常量单值格式），3 为完整 Constant 字段载荷；未知 TLV 跳过。物理类型沿用常量类型号，IPv4 为 9；CRC 复制对应帧头的 CRC，不存在为 0。
-- 值范围指向 `message_values.bin` 或 `values.bin.N` 的单个字段载荷帧；Bloom 范围指向同通道的 `message_bloom.bin` 或 `bloom.bin.N`。M1 可用空范围；具体 Bloom 算法与 `indexdb`、WAL 的实现不属于 M0。`metadata.json` 等 JSON 文件不使用二进制帧。
+- 值范围指向 `message_values.bin` 或 `values.bin.N` 的单个字段载荷帧；Bloom 范围指向同通道的 `message_bloom.bin` 或 `bloom.bin.N`。M1 的 Bloom 文件均为零字节，范围与 CRC 均为 0。`metadata.json` 等 JSON 文件不使用二进制帧。
+
+## 清单和发布
+
+顶层 `format_version` 内容为 `1`。分区为 `partitions/YYYYMMDD`（UTC）。以下 JSON 项均必填，不接受未知版本和未知结构字段。整数必须精确解码，不能经浮点数中转。下列示例是[独立样本](../crates/sf-storage/tests/reference.json)中的两份清单，依次为 `indexdb/parts.json` 和 `datadb/parts.json`：
+
+```json
+{"format_version":1,"streams":{"1":{}},"crc32c":3900014788}
+```
+```json
+{"format_version":1,"parts":["0000000000000001"],"crc32c":359557497}
+```
+
+- `streams` 为当日从 1 开始的连续 `u64` 十进制键到标签对象（字符串到字符串）的双射。按标签名排序；`_stream` 输出 `{k="值",...}`，值用 JSON 引号及转义。ID 不能跨日比较。允许已分配但暂未被引用的 ID，重启后不重新分配给其他标签。此处为最小可恢复字典，不是倒排索引。
+- `parts` 为唯一可见的数据 Part ID 数组，不得重复；已发布目录名为 16 位小写十六进制。两份清单的 `crc32c:u32` 分别只覆盖紧凑 `streams` 对象、紧凑 `parts` 数组。
+- `datadb/<id>/metadata.json` 的字段及 CRC 计算顺序为：`format_version:u16=1, id:非空字符串, rows:u64, blocks:u64, raw_bytes:u64, compressed_bytes:u64, min_ts:i64, max_ts:i64, max_wal_lsn:u64, streams:对象, num_shards:u8, files:对象, metadata_crc32c:u32`。`streams` 只包含此 Part 引用的 ID，允许不连续，必须与分区对应项相同。`max_wal_lsn` 在 M1 为 0。`raw_bytes` 为接入时规范化行长度之和；`compressed_bytes` 只计 `files` 中的二进制文件，含帧头，**不是**主存储分母。
+- `files` 恰好列出前述 9 个固定文件和从 0 到 `num_shards-1` 的值、Bloom 文件对（1..128 对）。每项按 `size:u64, crc32c:u32` 排列，CRC 覆盖整个文件的磁盘字节，空文件为 0。`metadata_crc32c` 覆盖自身置零后的整个紧凑元数据。
+- 紧凑序列化为无空白、无尾换行的 UTF-8 JSON。结构按上述次序，Stream ID 按数值升序，其余映射按原始 UTF-8 键升序。整数十进制无前导零；字符串仅转义双引号、反斜线及 U+0000..001F（有短转义用 `\b\f\n\r\t`，其余 `\u00xx` 小写）。磁盘 JSON 可排版，校验时还原紧凑形式。
+- 新分区先建立空数据清单。**先**将标签清单写临时文件、同步、原子改名并同步父目录；**再**将每个 Part 的文件及临时目录同步，改名进 `datadb` 并同步目录，最后以同样方式替换数据清单，切换内存快照。启动只加载清单，校验成功才清除未引用的 Part。清单损坏、已有 Part 却无数据清单、Part ID 或日期不符、引用缺失或标签不符时拒绝启动。
+
+## 统计和一致性
+
+已知 TLV 各至多出现一次。min/max 必须成对出现或同时省略，忽略 Missing/Null，载荷为一个类型字节和单值，**不含**字段头。M1 不使用统计裁剪查询。比较域如下：
+
+|字段 tag|物理类型|统计编码和比较|
+|---|---|---|
+|1|内联单值类型 2..6|只有 TLV 3，值范围和 CRC 均为零|
+|2|2|不写统计|
+|3、4、5|与 tag 相同|3 + i64 有符号升序；4 + f64 按 IEEE 754 totalOrder（含负零、NaN）；5 + u8，false < true|
+|6、7、8、10|6|不写统计。DecimalText 是文本，不得使用整数边界过滤|
+|9|9|**6 + S** 规范 IPv4 文本，按还原后的无符号 IPv4 数值比较，不按字符串比较|
+
+打开时核对元数据、文件集合与长度、列字典和稀疏索引；整文件 CRC 可通过 `NativePart::verify` 校验。其他帧按需校验，未访问的投影或页不承诺已验证。发现以下不一致必须报错，不得当成空结果：
+
+1. 列 ID 从 0 连续递增，名字唯一；每个非零列恰有一个合法分片。稀疏页按顺序无缝覆盖 `index.bin`，其 Stream 和时间界限与实际页一致，全页行数、块数合计与 Part 相等，块按 `(stream, time)` 非递减。
+2. 所有非空 Range 都须在对应文件内并恰为一帧。块内时间行数及首末时间与索引相符。两份列头列表数量相同，第一项 `_msg`，首偏移 4，ID 和偏移严格递增，条目 ID、边界与对应索引一致。
+3. 列头声明的 tag、物理类型、行数（取自块索引）、显式 Null 数与实际载荷相符，复制的 CRC 与对应值帧一致。`_msg` 必为完整非空值文本列，允许空串。未知 TLV 按其长度跳过，越界拒绝。
+
+## 独立校验
+
+运行 `python3 crates/sf-storage/tests/reference.py`，只用标准库独立构造非压缩样本并核对冻结的 JSON。`hex` 为各文件完整十六进制，`rows` 为期望值；两个索引页分别含两行、一行，`_msg` 内联 `ok` 且带未知 TLV 73。第一块的 `v` 在分片 1 保存整数 2、10，第二块没有该列头。`cargo test -p sf-storage --test reference` 将它还原成目录，并构造重新计算过 CRC 的错误引用。另有[压缩 Part 样本](../crates/sf-format/tests/golden/v1)覆盖重复时间、混合类型、IPv4 和稀疏列；比较解码结果，不要求重压缩字节相同。
