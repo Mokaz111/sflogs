@@ -70,7 +70,7 @@ pub async fn insert(
     app.ingest
         .run(move || {
             let rows = parse_json_lines(&body, &stream_fields, received).map_err(bad)?;
-            if app.storage.insert(rows) {
+            if app.storage.insert(rows).map_err(internal)? {
                 app.storage.freeze().map_err(internal)?;
             }
             Ok(StatusCode::NO_CONTENT)
@@ -82,6 +82,15 @@ pub async fn insert(
 pub async fn flush(State(app): State<App>) -> Result<StatusCode, Failure> {
     app.ingest
         .run(move || app.storage.flush())
+        .await
+        .map_err(busy)?
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn compact(State(app): State<App>) -> Result<StatusCode, Failure> {
+    app.ingest
+        .run(move || app.storage.compact())
         .await
         .map_err(busy)?
         .map_err(internal)?;

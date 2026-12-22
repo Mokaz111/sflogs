@@ -18,6 +18,25 @@ pub struct Query {
     terms: Vec<Term>,
 }
 
+impl Query {
+    /// Complete tokens that a Bloom filter may use as a negative test.
+    /// Phrase punctuation is ignored here; the exact `_msg` check still runs.
+    pub fn bloom_tokens(&self) -> Vec<&str> {
+        let mut tokens = Vec::new();
+        for term in &self.terms {
+            match term {
+                Term::Token(token) => tokens.push(token.as_str()),
+                Term::Phrase(phrase) => tokens.extend(
+                    phrase
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|token| !token.is_empty()),
+                ),
+            }
+        }
+        tokens
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Term {
     Token(String),

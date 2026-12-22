@@ -6,7 +6,7 @@ use bytes::Buf;
 use sf_codec::{Encoding, MAX_BYTES, decode_column, decode_timestamps, encode_column};
 use sf_types::{ColumnBatch, ColumnData, NamedColumn, ScalarValue as Value};
 
-use crate::io::{Files, HEADERS, OFFSETS, RangeReader, Span, TIME, string, value_file};
+use crate::io::{Files, HEADERS, OFFSETS, RangeReader, Span, TIME, bloom_file, string, value_file};
 use crate::{BlockLocator, NativePart};
 
 pub struct ColumnWriter<'a> {
@@ -36,6 +36,15 @@ impl<'a> ColumnWriter<'a> {
         } else {
             self.files.append(&value_file(id, shard), &payload)?
         };
+        let (bloom, bloom_crc) = if encoding == Encoding::Constant {
+            (Span::default(), 0)
+        } else {
+            let budget = (span.size as usize).saturating_mul(30) / 100;
+            match sf_index::bloom::build(encoding, values, id == 0, crc, budget) {
+                Some(filter) => self.files.append(&bloom_file(id, shard), &filter)?,
+                None => (Span::default(), 0),
+            }
+        };
         let nulls = values.iter().filter(|v| matches!(v, Value::Null)).count() as u32;
         let dst = &mut self.headers;
         let start = dst.len();
@@ -47,9 +56,9 @@ impl<'a> ColumnWriter<'a> {
         dst.push(physical(&payload)?);
         dst.extend(nulls.to_le_bytes());
         span.put(dst);
-        Span::default().put(dst);
+        bloom.put(dst);
         dst.extend(crc.to_le_bytes());
-        dst.extend(0_u32.to_le_bytes());
+        dst.extend(bloom_crc.to_le_bytes());
         if encoding == Encoding::Constant {
             tlv(dst, 3, &payload);
         } else {
@@ -130,7 +139,9 @@ struct Header<'a> {
     physical: u8,
     nulls: u32,
     values: Span,
+    bloom: Span,
     crc: u32,
+    bloom_crc: u32,
     constant: Option<&'a [u8]>,
 }
 
@@ -147,9 +158,10 @@ impl<'a> Header<'a> {
         let values = Span::get(&mut src)?;
         let bloom = Span::get(&mut src)?;
         let crc = src.try_get_u32_le()?;
+        let bloom_crc = src.try_get_u32_le()?;
         ensure!(
-            bloom == Span::default() && src.try_get_u32_le()? == 0,
-            "unexpected Bloom in M1"
+            (bloom == Span::default()) == (bloom_crc == 0),
+            "Bloom range and CRC disagree"
         );
         let mut constant = None;
         let mut seen = [false; 4];
@@ -189,7 +201,9 @@ impl<'a> Header<'a> {
             physical,
             nulls,
             values,
+            bloom,
             crc,
+            bloom_crc,
             constant,
         })
     }
@@ -356,6 +370,33 @@ impl NativePart {
             }
         }
         Ok(batch)
+    }
+
+    /// Negative Bloom results skip a block. Missing filters never reject rows.
+    pub fn may_contain_tokens(&self, loc: &BlockLocator, tokens: &[&str]) -> Result<bool> {
+        if tokens.is_empty() {
+            return Ok(true);
+        }
+        let index = loc.offsets.read(&*self.storage.reader(OFFSETS)?, None)?;
+        let mut src = index.as_slice();
+        let count = src.try_get_u32_le()? as usize;
+        let (entries, trailing) = src.as_chunks::<8>();
+        ensure!(
+            entries.len() == count && trailing.is_empty() && count > 0,
+            "invalid header index"
+        );
+        let headers = loc.headers.read(&*self.storage.reader(HEADERS)?, None)?;
+        let start = offset(&entries[0]);
+        let end = entries.get(1).map_or(headers.len(), offset);
+        let header = Header::parse(0, headers.get(start..end).context("header out of bounds")?)?;
+        if header.bloom == Span::default() {
+            return Ok(true);
+        }
+        let file = bloom_file(0, 0);
+        let raw = header
+            .bloom
+            .read(&*self.storage.reader(&file)?, Some(header.bloom_crc))?;
+        sf_index::bloom::may_contain_tokens(&raw, header.crc, tokens)
     }
 }
 

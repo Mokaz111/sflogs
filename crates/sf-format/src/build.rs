@@ -15,7 +15,7 @@ const TARGET: u64 = 2 << 20;
 const MAX_CELLS: usize = 2 << 20;
 const MAX_MULTIROW_COLUMNS: usize = 32_768;
 
-pub fn encode(id: String, rows: &[InputRecord]) -> Result<(PartMeta, Storage)> {
+pub fn encode(id: String, rows: &[InputRecord], max_wal_lsn: u64) -> Result<(PartMeta, Storage)> {
     let first = rows.first().context("empty part")?;
     let mut meta = PartMeta {
         id,
@@ -26,7 +26,7 @@ pub fn encode(id: String, rows: &[InputRecord]) -> Result<(PartMeta, Storage)> {
         compressed_bytes: 0,
         min_ts: first.record.timestamp,
         max_ts: first.record.timestamp,
-        max_wal_lsn: 0,
+        max_wal_lsn,
         streams: BTreeMap::new(),
         num_shards: 1,
         files: BTreeMap::new(),

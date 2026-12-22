@@ -54,7 +54,11 @@ impl QueryNodeExecutor for Storage {
                     !(ctx.cancelled)() && Instant::now() < ctx.deadline,
                     "query cancelled or timed out"
                 );
+                let tokens = plan.bloom_tokens();
                 for block in part.prune_blocks(&predicate)? {
+                    if !tokens.is_empty() && !part.may_contain_tokens(&block, &tokens)? {
+                        continue;
+                    }
                     work.push((day.streams.clone(), part.clone(), block));
                 }
             }

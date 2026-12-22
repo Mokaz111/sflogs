@@ -9,7 +9,8 @@ mod io;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use roaring::RoaringTreemap;
@@ -18,8 +19,8 @@ use sf_types::{ColumnBatch, InputRecord, StreamLabels, TimeRange};
 
 pub use index::BlockLocator;
 use index::Page;
-pub use io::RangeReader;
 use io::Storage;
+pub use io::{PartitionDir, RangeReader};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -80,9 +81,6 @@ impl PartMeta {
                 .files
                 .get(&name)
                 .with_context(|| format!("missing {name}"))?;
-            if name.contains("bloom") {
-                ensure!(file.size == 0, "unexpected Bloom data in M1");
-            }
             if file.size == 0 {
                 ensure!(file.crc32c == 0, "nonzero checksum for empty {name}");
             }
@@ -132,7 +130,11 @@ pub struct NativePart {
 impl NativePart {
     /// Rows must be sorted by (stream_id, timestamp) and belong to one UTC day.
     pub fn build(id: String, rows: &[InputRecord]) -> Result<Self> {
-        let (meta, storage) = build::encode(id, rows)?;
+        Self::build_logged(id, rows, 0)
+    }
+
+    pub fn build_logged(id: String, rows: &[InputRecord], max_lsn: u64) -> Result<Self> {
+        let (meta, storage) = build::encode(id, rows, max_lsn)?;
         Self::load(meta, storage)
     }
 
@@ -164,11 +166,24 @@ impl NativePart {
     /// Check the manifest, file set, sizes, dictionaries and sparse index now.
     /// Other frames are range-read and CRC-checked only when visited.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut meta: PartMeta = serde_json::from_slice(&fs::read(path.join("metadata.json"))?)?;
+        Self::open_disk(Arc::new(PartitionDir::new(path)), PathBuf::new())
+    }
+
+    pub fn open_in(dir: Arc<PartitionDir>, id: &str) -> Result<Self> {
+        ensure!(
+            id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid part id"
+        );
+        Self::open_disk(dir, Path::new("datadb").join(id))
+    }
+
+    fn open_disk(dir: Arc<PartitionDir>, relative: PathBuf) -> Result<Self> {
+        let data = dir.with_path(|path| fs::read(path.join(&relative).join("metadata.json")))?;
+        let mut meta: PartMeta = serde_json::from_slice(&data)?;
         let expected = meta.metadata_crc32c;
         meta.seal()?;
         ensure!(meta.metadata_crc32c == expected, "metadata CRC32C mismatch");
-        Self::load(meta, Storage::Disk(path.to_owned()))
+        Self::load(meta, Storage::Disk(dir, relative))
     }
 
     fn load(meta: PartMeta, storage: Storage) -> Result<Self> {

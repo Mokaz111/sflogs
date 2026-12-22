@@ -448,6 +448,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -735,6 +741,23 @@ dependencies = [
  "serde",
  "serde_json",
  "sf-codec",
+ "sf-index",
+ "sf-types",
+ "tempfile",
+]
+
+[[package]]
+name = "sf-index"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "regex",
+ "roaring",
+ "serde",
+ "serde_json",
+ "sf-codec",
  "sf-types",
  "tempfile",
 ]
@@ -787,11 +810,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "roaring",
+ "rustix",
  "serde",
  "serde_json",
  "sf-codec",
  "sf-format",
+ "sf-index",
  "sf-types",
+ "sf-wal",
  "tempfile",
  "time",
 ]
@@ -802,6 +828,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sf-wal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc32c",
+ "lz4_flex",
+ "serde",
+ "serde_json",
+ "sf-types",
+ "tempfile",
 ]
 
 [[package]]

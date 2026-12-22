@@ -1,8 +1,7 @@
-use super::{Day, Streams, day_key};
+use super::{Day, day_key};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sf_format::NativePart;
-use sf_types::StreamLabels;
+use sf_format::{NativePart, PartitionDir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
@@ -23,25 +22,6 @@ impl Manifest {
         Ok(Self {
             format_version: 1,
             parts,
-            crc32c,
-        })
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StreamManifest {
-    format_version: u16,
-    streams: BTreeMap<u64, StreamLabels>,
-    crc32c: u32,
-}
-
-impl StreamManifest {
-    pub fn new(labels: &BTreeMap<u64, StreamLabels>) -> Result<Self> {
-        let crc32c = sf_codec::crc32c(&serde_json::to_vec(labels)?);
-        Ok(Self {
-            format_version: 1,
-            streams: labels.clone(),
             crc32c,
         })
     }
@@ -77,27 +57,18 @@ fn is_id(name: &str) -> bool {
 }
 
 fn load_day(dir: &Path, key: &str) -> Result<Day> {
-    let mapping = dir.join("indexdb/parts.json");
-    let mut streams = Streams::default();
-    if mapping.try_exists()? {
-        let m: StreamManifest = serde_json::from_reader(File::open(mapping)?)?;
-        ensure!(
-            m.format_version == 1 && m.crc32c == sf_codec::crc32c(&serde_json::to_vec(&m.streams)?),
-            "invalid stream manifest"
-        );
-        for (id, labels) in m.streams {
-            ensure!(
-                id == streams.labels.len() as u64 + 1 && streams.assign(&labels) == id,
-                "ambiguous stream id or labels"
-            );
-        }
-    }
+    let streams = sf_index::streams::load(&dir.join("indexdb"))?;
     let mut day = Day {
         streams: Arc::new(streams),
+        dir: Arc::new(PartitionDir::new(dir)),
         ..Day::default()
     };
     let data = dir.join("datadb");
     let manifest = data.join("parts.json");
+    let tmp = data.join("parts.json.tmp");
+    if tmp.try_exists()? {
+        fs::remove_file(tmp)?;
+    }
     let mut ids = BTreeSet::new();
     let has_manifest = manifest.try_exists()?;
     if has_manifest {
@@ -111,8 +82,8 @@ fn load_day(dir: &Path, key: &str) -> Result<Day> {
                 is_id(&id) && ids.insert(id.clone()),
                 "invalid or duplicate part id"
             );
-            let part =
-                NativePart::open(&data.join(&id)).with_context(|| format!("open part {id}"))?;
+            let part = NativePart::open_in(day.dir.clone(), &id)
+                .with_context(|| format!("open part {id}"))?;
             ensure!(
                 part.meta.id == id
                     && day_key(part.meta.min_ts) == key
@@ -121,11 +92,12 @@ fn load_day(dir: &Path, key: &str) -> Result<Day> {
             );
             for (sid, labels) in &part.meta.streams {
                 ensure!(
-                    day.streams.labels.get(sid) == Some(labels),
+                    day.streams.get(*sid) == Some(labels),
                     "missing or inconsistent stream {sid}"
                 );
             }
             day.next_id = day.next_id.max(u64::from_str_radix(&id, 16)?);
+            day.durable_lsn = day.durable_lsn.max(part.meta.max_wal_lsn);
             day.disk.push(Arc::new(part));
         }
     }

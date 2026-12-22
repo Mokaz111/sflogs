@@ -3,22 +3,27 @@
 #![forbid(unsafe_code)]
 
 mod catalog;
+mod maintenance;
 mod memtable;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use catalog::{Manifest, StreamManifest, atomic_json, load, make_dir, sync_dir};
+use catalog::{Manifest, atomic_json, load, make_dir, sync_dir};
+use maintenance::{Maintenance, Retired};
 use memtable::Memtable;
 use roaring::RoaringTreemap;
-use sf_format::{NativePart, PartMeta};
+use sf_format::{NativePart, PartMeta, PartitionDir};
+pub use sf_index::streams::Streams;
 use sf_types::{InputRecord, StreamId, StreamLabels, TimeRange};
+pub use sf_wal::Mode as WalMode;
+use sf_wal::Wal;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use time::OffsetDateTime;
 
@@ -40,40 +45,13 @@ pub trait StreamCatalog: Send + Sync {
     fn get_stream_labels(&self, id: StreamId) -> Result<Option<StreamLabels>>;
 }
 
-#[derive(Default, Clone)]
-pub struct Streams {
-    labels: BTreeMap<StreamId, StreamLabels>,
-    ids: BTreeMap<StreamLabels, StreamId>,
-}
-
-impl Streams {
-    fn assign(&mut self, labels: &StreamLabels) -> StreamId {
-        if let Some(id) = self.ids.get(labels) {
-            return *id;
-        }
-        let id = self.labels.len() as u64 + 1;
-        self.ids.insert(labels.clone(), id);
-        self.labels.insert(id, labels.clone());
-        id
-    }
-}
-
 impl StreamCatalog for Streams {
     fn resolve_streams(&self, matchers: &[StreamMatcher]) -> Result<RoaringTreemap> {
-        Ok(self
-            .labels
-            .iter()
-            .filter_map(|(id, labels)| {
-                matchers
-                    .iter()
-                    .all(|(k, v)| labels.get(k) == Some(v))
-                    .then_some(*id)
-            })
-            .collect())
+        Ok(self.resolve(matchers))
     }
 
     fn get_stream_labels(&self, id: StreamId) -> Result<Option<StreamLabels>> {
-        Ok(self.labels.get(&id).cloned())
+        Ok(self.get(id).cloned())
     }
 }
 
@@ -96,61 +74,147 @@ pub trait Catalog: Send + Sync {
 
 #[derive(Default)]
 struct Day {
+    dir: Arc<PartitionDir>,
     streams: Arc<Streams>,
     disk: Vec<Arc<NativePart>>,
     memory: Vec<Arc<NativePart>>,
     next_id: u64,
+    durable_lsn: u64,
 }
+
+type Pending = BTreeMap<DayKey, Vec<(InputRecord, u64)>>;
 
 pub struct Storage {
     root: PathBuf,
-    _lock: File,
+    wal: Option<Wal>,
+    applied: AtomicU64,
+    checkpoint: AtomicU64,
+    // A rotation fences WAL append through memtable insertion, not disk IO.
+    boundary: RwLock<()>,
     shards: Vec<Mutex<Memtable>>,
     next_shard: AtomicUsize,
     // Only rotations serialize. Ingest can append to new buffers while the
     // frozen batch is encoding. Keep failed rotations here for a retry.
-    frozen: Mutex<BTreeMap<DayKey, Vec<InputRecord>>>,
+    frozen: Mutex<Pending>,
     days: RwLock<BTreeMap<DayKey, Day>>,
     flush_guard: Mutex<()>,
     publish_guard: Mutex<()>,
+    maintenance: Maintenance,
+    retired: Mutex<Vec<Retired>>,
+    retired_parts: Mutex<Vec<Arc<NativePart>>>,
+    // Keep the exclusive lock until after the WAL writer is dropped.
+    _lock: File,
 }
 
 impl Storage {
     pub fn open(path: impl AsRef<Path>, shard_count: usize) -> Result<Self> {
+        Self::open_with_wal(path, shard_count, WalMode::default())
+    }
+
+    pub fn open_with_wal(
+        path: impl AsRef<Path>,
+        shard_count: usize,
+        mode: WalMode,
+    ) -> Result<Self> {
         ensure!(shard_count > 0, "at least one shard is required");
         let root = path.as_ref().to_owned();
         let (lock, days) = load(&root)?;
-        Ok(Self {
+        let watermarks: BTreeMap<_, _> = days
+            .iter()
+            .map(|(k, d)| (k.clone(), d.durable_lsn))
+            .collect();
+        let floor = watermarks.values().copied().max().unwrap_or(0);
+        let mut db = Self {
             root,
             _lock: lock,
+            wal: None,
+            boundary: RwLock::default(),
+            applied: AtomicU64::new(0),
+            checkpoint: AtomicU64::new(0),
+            maintenance: Maintenance::default(),
             shards: (0..shard_count).map(|_| Mutex::default()).collect(),
             next_shard: AtomicUsize::new(0),
             frozen: Mutex::default(),
             days: RwLock::new(days),
             flush_guard: Mutex::default(),
             publish_guard: Mutex::default(),
-        })
+            retired: Mutex::default(),
+            retired_parts: Mutex::default(),
+        };
+        // A day manifest atomically covers all chunks of every accepted
+        // request through its own high water mark. Different days can be at
+        // different boundaries after a crash. Never skip by the global max.
+        let mut replay_bytes = 0;
+        let wal = Wal::open(&db.root.join("wal"), mode, floor, |lsn, mut rows| {
+            rows.retain(|r| {
+                lsn > watermarks
+                    .get(&day_key(r.record.timestamp))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            replay_bytes += rows.iter().map(|r| r.raw_bytes).sum::<u64>();
+            db.enqueue(rows, lsn);
+            if replay_bytes >= TARGET_BYTES {
+                db.flush()?;
+                replay_bytes = 0;
+            }
+            Ok(())
+        })?;
+        db.applied.store(wal.last_lsn(), Ordering::Release);
+        db.wal = Some(wal);
+        db.flush()?;
+        Ok(db)
     }
 
     /// Returns true when the worker should start an early freeze.
-    pub fn insert(&self, rows: Vec<InputRecord>) -> bool {
+    pub fn insert(&self, rows: Vec<InputRecord>) -> Result<bool> {
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        ensure!(
+            !self.maintenance.disk_full(&self.root),
+            "disk high water mark"
+        );
+        let _guard = self.boundary.read().unwrap();
+        let lsn = self
+            .wal
+            .as_ref()
+            .context("recovery incomplete")?
+            .append(&rows)?;
+        Ok(self.enqueue(rows, lsn))
+    }
+
+    fn enqueue(&self, rows: Vec<InputRecord>, lsn: u64) -> bool {
         let index = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.shards.len();
         let mut shard = self.shards[index].lock().unwrap();
         for row in rows {
-            shard.push(row);
+            shard.push(row, lsn);
         }
+        self.applied.fetch_max(lsn, Ordering::Release);
         shard.bytes >= TARGET_BYTES
     }
 
     pub fn freeze(&self) -> Result<()> {
+        self.rotate().map(|_| ())
+    }
+
+    fn rotate(&self) -> Result<u64> {
         let mut pending = self.frozen.lock().unwrap();
-        for shard in &self.shards {
-            let table = std::mem::take(&mut *shard.lock().unwrap());
-            for row in table.into_rows() {
+        let (tables, cut) = {
+            let _boundary = self.boundary.write().unwrap();
+            let tables = self
+                .shards
+                .iter()
+                .map(|s| std::mem::take(&mut *s.lock().unwrap()))
+                .collect::<Vec<_>>();
+            (tables, self.applied.load(Ordering::Acquire))
+        };
+        for table in tables {
+            for (row, lsn) in table.into_rows() {
                 pending
                     .entry(day_key(row.record.timestamp))
                     .or_default()
-                    .push(row);
+                    .push((row, lsn));
             }
         }
         while let Some((key, _)) = pending.first_key_value() {
@@ -158,14 +222,17 @@ impl Storage {
             let rows = pending.get_mut(&key).unwrap();
             let mut next_id = {
                 let mut days = self.days.write().unwrap();
-                let day = days.entry(key.clone()).or_default();
+                let day = days.entry(key.clone()).or_insert_with(|| Day {
+                    dir: Arc::new(PartitionDir::new(&self.root.join("partitions").join(&key))),
+                    ..Day::default()
+                });
                 let streams = Arc::make_mut(&mut day.streams);
-                for row in rows.iter_mut() {
+                for (row, _) in rows.iter_mut() {
                     row.record.stream_id = streams.assign(&row.labels);
                 }
                 day.next_id
             };
-            rows.sort_by_key(|row| (row.record.stream_id, row.record.timestamp));
+            rows.sort_by_key(|(row, _)| (row.record.stream_id, row.record.timestamp));
             // Prepare a whole day's rotation before making any of it visible.
             // On error `pending` still owns every row for the next retry.
             let mut rest = rows.as_slice();
@@ -174,7 +241,7 @@ impl Storage {
                 let mut bytes = 0u64;
                 let count = rest
                     .iter()
-                    .take_while(|r| {
+                    .take_while(|(r, _)| {
                         bytes = bytes.saturating_add(r.raw_bytes);
                         bytes <= TARGET_BYTES
                     })
@@ -182,7 +249,9 @@ impl Storage {
                     .max(1);
                 let (chunk, tail) = rest.split_at(count);
                 next_id = next_id.checked_add(1).context("part id overflow")?;
-                let part = NativePart::build(format!("{next_id:016x}"), chunk)
+                let max_lsn = chunk.iter().map(|(_, lsn)| *lsn).max().unwrap();
+                let inputs = chunk.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+                let part = NativePart::build_logged(format!("{next_id:016x}"), &inputs, max_lsn)
                     .with_context(|| format!("freeze {count} rows for {key}"))?;
                 parts.push(Arc::new(part));
                 rest = tail;
@@ -193,16 +262,20 @@ impl Storage {
             day.memory.extend(parts);
             pending.remove(&key);
         }
-        Ok(())
+        Ok(cut)
     }
 
     pub fn flush(&self) -> Result<()> {
-        self.flush_with(|| Ok(()))
+        self.flush_with(|| Ok(()), || Ok(()))
     }
 
-    fn flush_with(&self, after_labels: impl Fn() -> Result<()>) -> Result<()> {
+    fn flush_with(
+        &self,
+        after_labels: impl Fn() -> Result<()>,
+        after_data: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let _guard = self.flush_guard.lock().unwrap();
-        self.freeze()?;
+        let cut = self.rotate()?;
         let work: Vec<_> = self
             .days
             .read()
@@ -228,10 +301,13 @@ impl Storage {
             }
             // A crash after this point may leave unused IDs, but can never
             // expose data whose IDs aren't already durable.
-            atomic_json(
-                &index.join("parts.json"),
-                &StreamManifest::new(&streams.labels)?,
-            )?;
+            sf_index::streams::publish(&index, &streams)?;
+            {
+                let mut days = self.days.write().unwrap();
+                if let Some(day) = days.get_mut(&key) {
+                    Arc::make_mut(&mut day.streams).mark_published();
+                }
+            }
             after_labels()?;
             let mut added = Vec::new();
             for part in parts {
@@ -257,6 +333,13 @@ impl Storage {
             }
             sync_dir(&data)?;
             self.commit_part(key, added, Vec::new())?;
+            after_data()?;
+        }
+        if let Some(wal) = &self.wal
+            && cut > self.checkpoint.load(Ordering::Acquire)
+        {
+            wal.checkpoint(cut)?;
+            self.checkpoint.store(cut, Ordering::Release);
         }
         Ok(())
     }
@@ -292,30 +375,74 @@ impl Catalog for Storage {
         removed: Vec<PartId>,
     ) -> Result<()> {
         let _guard = self.publish_guard.lock().unwrap();
-        ensure!(removed.is_empty(), "part replacement not supported in M1");
-        let (mut disk, memory) = {
+        let (mut disk, memory, dir) = {
             let days = self.days.read().unwrap();
             let day = days.get(&partition).context("unknown day")?;
-            (day.disk.clone(), day.memory.clone())
+            (day.disk.clone(), day.memory.clone(), day.dir.clone())
         };
-        let data = self.root.join("partitions").join(&partition).join("datadb");
         for meta in &added {
             ensure!(
-                memory.iter().any(|p| p.meta == *meta)
-                    && !disk.iter().any(|p| p.meta.id == meta.id),
-                "not a pending part"
+                !disk.iter().any(|p| p.meta.id == meta.id),
+                "part already published"
             );
-            let part = NativePart::open(&data.join(&meta.id))?;
+            let part = if let Some(pending) = memory.iter().find(|p| p.meta == *meta) {
+                pending.clone()
+            } else {
+                Arc::new(NativePart::open_in(dir.clone(), &meta.id)?)
+            };
             ensure!(part.meta == *meta, "unexpected part identity");
-            disk.push(Arc::new(part));
+            disk.push(part);
         }
+        let removed_parts: Vec<_> = disk
+            .iter()
+            .filter(|part| removed.iter().any(|id| id == &part.meta.id))
+            .cloned()
+            .collect();
+        ensure!(
+            removed_parts.len() == removed.len(),
+            "compaction removed an unknown part"
+        );
+        disk.retain(|part| !removed.iter().any(|id| id == &part.meta.id));
         let manifest = Manifest::new(disk.iter().map(|p| p.meta.id.clone()).collect())?;
+        let data = self.root.join("partitions").join(&partition).join("datadb");
         atomic_json(&data.join("parts.json"), &manifest)?;
         let mut days = self.days.write().unwrap();
         let day = days.get_mut(&partition).unwrap();
         day.memory
             .retain(|p| !added.iter().any(|meta| meta.id == p.meta.id));
+        day.durable_lsn = disk
+            .iter()
+            .map(|part| part.meta.max_wal_lsn)
+            .max()
+            .unwrap_or(day.durable_lsn);
         day.disk = disk;
+        drop(days);
+        self.retired_parts.lock().unwrap().extend(removed_parts);
+        self.gc_parts(&partition)?;
+        Ok(())
+    }
+}
+
+impl Storage {
+    pub(crate) fn gc_parts(&self, partition: &str) -> Result<()> {
+        let mut retired = self.retired_parts.lock().unwrap();
+        let mut keep = Vec::new();
+        for part in retired.drain(..) {
+            if Arc::strong_count(&part) == 1 {
+                let path = self
+                    .root
+                    .join("partitions")
+                    .join(partition)
+                    .join("datadb")
+                    .join(&part.meta.id);
+                if path.exists() {
+                    fs::remove_dir_all(path)?;
+                }
+            } else {
+                keep.push(part);
+            }
+        }
+        *retired = keep;
         Ok(())
     }
 }

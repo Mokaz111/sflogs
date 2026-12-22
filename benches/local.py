@@ -14,12 +14,17 @@ from victoria import request
 @contextmanager
 def instance(root):
     command = ["target/release/sflogs", "--listen", "127.0.0.1:0",
-               "--data-dir", root, "--flush-interval", "3600"]
+               "--data-dir", root, "--flush-interval", "3600",
+               "--wal", "group_commit", "--retention-days", "0"]
     with subprocess.Popen(command, stderr=subprocess.PIPE, text=True) as proc:
         try:
-            address = proc.stderr.readline()
+            address = ""
+            for line in proc.stderr:
+                if line.startswith("sflogs listening on "):
+                    address = line
+                    break
             if not address.startswith("sflogs listening on "):
-                raise RuntimeError(address)
+                raise RuntimeError(address or proc.stderr.read())
             yield int(address.rsplit(":", 1)[1])
         finally:
             proc.terminate()
@@ -48,7 +53,7 @@ def measure(case, root):
         if expected != actual or sum(actual.values()) != 65536:
             raise RuntimeError(case, (expected-actual).most_common(1), (actual-expected).most_common(1))
     partitions = Path(root) / "partitions"
-    metas = [json.loads(p.read_bytes()) for p in partitions.rglob("metadata.json")]
+    metas = [json.loads(p.read_bytes()) for p in partitions.glob("*/datadb/*/metadata.json")]
     raw = sum(meta["raw_bytes"] for meta in metas)
     binary = sum(meta["compressed_bytes"] for meta in metas)
     columns = sum(info["size"] for meta in metas for name, info in meta["files"].items()

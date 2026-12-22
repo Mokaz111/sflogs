@@ -9,13 +9,15 @@ pub(super) struct Memtable {
     messages: Vec<String>,
     labels: Vec<StreamLabels>,
     sizes: Vec<u64>,
+    lsns: Vec<u64>,
     columns: BTreeMap<String, Vec<(usize, ScalarValue)>>,
     pub bytes: u64,
 }
 
 impl Memtable {
-    pub fn push(&mut self, input: InputRecord) {
+    pub fn push(&mut self, input: InputRecord, lsn: u64) {
         let row = self.timestamps.len();
+        self.lsns.push(lsn);
         self.timestamps.push(input.record.timestamp);
         self.messages.push(input.record.message);
         self.labels.push(input.labels);
@@ -26,7 +28,7 @@ impl Memtable {
         }
     }
 
-    pub fn into_rows(self) -> Vec<InputRecord> {
+    pub fn into_rows(self) -> impl Iterator<Item = (InputRecord, u64)> {
         let mut rows: Vec<_> = self
             .timestamps
             .into_iter()
@@ -49,6 +51,6 @@ impl Memtable {
                 rows[row].record.fields.insert(key.clone(), value);
             }
         }
-        rows
+        rows.into_iter().zip(self.lsns)
     }
 }

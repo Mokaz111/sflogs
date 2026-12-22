@@ -24,7 +24,7 @@ fn day_scoped_ids_survive_restart_and_new_writes() -> Result<()> {
         row(-1, "checkout"),
         row(0, "cart"),
         row(1, "checkout"),
-    ]);
+    ])?;
     let before = db.snapshot(TimeRange::ALL)?;
     assert_eq!(before.len(), 2);
     assert_eq!(before[0].day, "19691231");
@@ -33,7 +33,7 @@ fn day_scoped_ids_survive_restart_and_new_writes() -> Result<()> {
     assert_eq!(before[0].parts.len(), 1);
     drop(db);
     let db = Storage::open(dir.path(), 2)?;
-    db.insert(vec![row(2, "checkout"), row(2, "catalog")]);
+    db.insert(vec![row(2, "checkout"), row(2, "catalog")])?;
     db.flush()?;
     let after = db.snapshot(TimeRange::ALL)?;
     for (day, id, app) in [
@@ -58,14 +58,14 @@ fn crash_after_stream_publish() -> Result<()> {
     const KEY: &str = "SF_TEST_STREAM_CRASH_DIR";
     if let Some(dir) = std::env::var_os(KEY) {
         let db = Storage::open(dir, 2)?;
-        db.insert(vec![row(0, "new")]);
-        db.flush_with(|| std::process::exit(73))?;
+        db.insert(vec![row(0, "new")])?;
+        db.flush_with(|| std::process::exit(73), || Ok(()))?;
         panic!("failpoint did not fire");
     }
     let dir = tempdir()?;
     {
         let db = Storage::open(dir.path(), 2)?;
-        db.insert(vec![row(0, "existing")]);
+        db.insert(vec![row(0, "existing")])?;
         db.flush()?;
     }
     let child = std::process::Command::new(std::env::current_exe()?)
@@ -75,17 +75,18 @@ fn crash_after_stream_publish() -> Result<()> {
     assert_eq!(child.code(), Some(73));
     let db = Storage::open(dir.path(), 2)?;
     let snap = db.snapshot(TimeRange::ALL)?;
-    assert_eq!(snap[0].parts.len(), 1);
-    assert_eq!(snap[0].parts[0].meta.rows, 1);
+    // WAL replays the unpublished row after the label-only crash.
+    assert_eq!(snap[0].parts.iter().map(|p| p.meta.rows).sum::<u64>(), 2);
     assert_eq!(
         snap[0].streams.get_stream_labels(2)?,
         Some(row(0, "new").labels)
     );
-    db.insert(vec![row(1, "other"), row(2, "new")]);
+    db.insert(vec![row(1, "other"), row(2, "new")])?;
     db.flush()?;
     let snap = db.snapshot(TimeRange::ALL)?;
-    assert_eq!(snap[0].parts[1].meta.streams[&2]["app"], "new");
-    assert_eq!(snap[0].parts[1].meta.streams[&3]["app"], "other");
+    let last = snap[0].parts.last().unwrap();
+    assert_eq!(last.meta.streams[&2]["app"], "new");
+    assert_eq!(last.meta.streams[&3]["app"], "other");
     Ok(())
 }
 
@@ -93,7 +94,7 @@ fn crash_after_stream_publish() -> Result<()> {
 fn invalid_manifest_or_missing_mapping_fails_closed() -> Result<()> {
     let dir = tempdir()?;
     let db = Storage::open(dir.path(), 1)?;
-    db.insert(vec![row(1, "svc")]);
+    db.insert(vec![row(1, "svc")])?;
     db.flush()?;
     drop(db);
     let day = dir.path().join("partitions/19700101");
@@ -124,7 +125,7 @@ fn concurrent_shards_do_not_duplicate_during_flush() -> Result<()> {
         for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..100 {
-                    db.insert(vec![row(42, "shared")]);
+                    db.insert(vec![row(42, "shared")]).unwrap();
                 }
             });
         }
@@ -135,5 +136,80 @@ fn concurrent_shards_do_not_duplicate_during_flush() -> Result<()> {
     let db = Storage::open(dir.path(), 1)?;
     let snap = db.snapshot(TimeRange::ALL)?;
     assert_eq!(snap[0].parts.iter().map(|p| p.meta.rows).sum::<u64>(), 400);
+    Ok(())
+}
+
+#[test]
+fn wal_recovers_unflushed_rows_without_duplicates() -> Result<()> {
+    let dir = tempdir()?;
+    {
+        let db = Storage::open(dir.path(), 2)?;
+        db.insert(vec![row(1, "cart"), row(86_400_000_000_000, "cart")])?;
+        db.flush()?;
+        db.insert(vec![row(2, "cart")])?;
+    }
+    let db = Storage::open(dir.path(), 2)?;
+    let snap = db.snapshot(TimeRange::ALL)?;
+    let rows: u64 = snap
+        .iter()
+        .flat_map(|day| &day.parts)
+        .map(|p| p.meta.rows)
+        .sum();
+    assert_eq!(rows, 3);
+    Ok(())
+}
+
+#[test]
+fn crash_after_one_day_publish_replays_the_other_day() -> Result<()> {
+    const KEY: &str = "SF_TEST_DAY_CRASH_DIR";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let db = Storage::open(dir, 2)?;
+        db.insert(vec![row(1, "a"), row(86_400_000_000_000, "b")])?;
+        db.flush_with(|| Ok(()), || std::process::exit(74))?;
+        panic!("failpoint did not fire");
+    }
+    let dir = tempdir()?;
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::crash_after_one_day_publish_replays_the_other_day",
+        ])
+        .env(KEY, dir.path())
+        .status()?;
+    assert_eq!(child.code(), Some(74));
+    let db = Storage::open(dir.path(), 2)?;
+    let snap = db.snapshot(TimeRange::ALL)?;
+    let rows: u64 = snap
+        .iter()
+        .flat_map(|day| &day.parts)
+        .map(|p| p.meta.rows)
+        .sum();
+    assert_eq!(rows, 2);
+    assert_eq!(snap.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn compaction_and_retention_keep_live_rows() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Storage::open(dir.path(), 1)?;
+    db.set_retention_days(1);
+    for i in 0..4 {
+        db.insert(vec![row(10 + i, "svc")])?;
+        db.flush()?;
+    }
+    let before = db.snapshot(TimeRange::ALL)?;
+    assert!(before[0].parts.len() >= 4);
+    db.compact()?;
+    let after = db.snapshot(TimeRange::ALL)?;
+    assert_eq!(after[0].parts.iter().map(|p| p.meta.rows).sum::<u64>(), 4);
+    assert!(after[0].parts.len() < before[0].parts.len());
+    db.insert(vec![row(1, "old")])?;
+    db.flush()?;
+    // 1970-01-01 is far older than one retention day.
+    db.retain()?;
+    let snap = db.snapshot(TimeRange::ALL)?;
+    assert!(snap.iter().all(|day| day.day != "19700101"));
+    assert!(!dir.path().join("partitions/19700101").exists());
     Ok(())
 }

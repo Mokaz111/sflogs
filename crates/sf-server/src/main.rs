@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use pool::Pool;
-use sf_storage::Storage;
+use sf_storage::{Storage, WalMode};
 use std::{env, sync::Arc, time::Duration};
 
 #[derive(Clone)]
@@ -32,6 +32,7 @@ fn router(app: App) -> Router {
         .route("/insert/jsonline", post(http::insert))
         .route("/select/logsql/query", get(http::query).post(http::query))
         .route("/internal/force_flush", post(http::flush))
+        .route("/internal/compact", post(http::compact))
         .layer(DefaultBodyLimit::max(32 << 20))
         .with_state(app)
 }
@@ -58,10 +59,12 @@ fn main() -> Result<()> {
     let workers = std::thread::available_parallelism()?.get();
     let mut shards = workers;
     let mut interval = 5u64;
+    let mut wal = WalMode::default();
+    let mut retention_days = 7u64;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!(
-                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS]"
+                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N]"
             );
             return Ok(());
         }
@@ -74,6 +77,8 @@ fn main() -> Result<()> {
             "--stream-fields" => stream_fields = http::fields(&value),
             "--shards" => shards = value.parse()?,
             "--flush-interval" => interval = value.parse()?,
+            "--wal" => wal = value.parse()?,
+            "--retention-days" => retention_days = value.parse()?,
             _ => bail!("unknown flag {flag}"),
         }
     }
@@ -81,7 +86,8 @@ fn main() -> Result<()> {
         (1..=4096).contains(&shards) && (1..=3600).contains(&interval),
         "invalid shard count or flush interval"
     );
-    let storage = Arc::new(Storage::open(dir, shards)?);
+    let storage = Arc::new(Storage::open_with_wal(dir, shards, wal)?);
+    storage.set_retention_days(retention_days);
     let (ingest, writers) = Pool::new("ingest", workers)?;
     let (query, readers) = Pool::new("query", workers)?;
     let app = App {
@@ -103,7 +109,9 @@ fn main() -> Result<()> {
                 receiver.recv_timeout(Duration::from_secs(1))
             {
                 tick += 1;
-                let result = if tick % interval == 0 {
+                let result = if tick % 60 == 0 {
+                    background.maintain()
+                } else if tick % interval == 0 {
                     background.flush()
                 } else {
                     background.freeze()
