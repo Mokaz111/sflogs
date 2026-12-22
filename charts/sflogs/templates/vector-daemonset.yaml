@@ -1,4 +1,8 @@
 {{- if .Values.vector.enabled -}}
+{{- $configMaps := .Values.vector.existingConfigMaps | default list -}}
+{{- if and (empty $configMaps) .Values.vector.customConfigName }}
+{{- $configMaps = list .Values.vector.customConfigName }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -26,7 +30,8 @@ spec:
         - name: vector
           image: "{{ .Values.vector.image.repository }}:{{ .Values.vector.image.tag }}"
           imagePullPolicy: {{ .Values.vector.image.pullPolicy }}
-          args: ["--config", "/etc/vector/vector.yaml"]
+          args:
+            {{- toYaml (.Values.vector.args | default (list "-w" "--config-dir" "/etc/vector/")) | nindent 12 }}
           env:
             - name: VECTOR_SELF_NODE_NAME
               valueFrom:
@@ -36,7 +41,7 @@ spec:
             - name: config
               mountPath: /etc/vector
             - name: data
-              mountPath: /vector-data-dir
+              mountPath: {{ .Values.vector.dataDir | default "/vector-data-dir" }}
             - name: var-log
               mountPath: /var/log
               readOnly: true
@@ -49,8 +54,12 @@ spec:
           {{- end }}
       volumes:
         - name: config
-          configMap:
-            name: {{ include "sflogs.vectorName" . }}
+          projected:
+            sources:
+              {{- range $configMaps }}
+              - configMap:
+                  name: {{ . }}
+              {{- end }}
         - name: data
           hostPath:
             path: /var/lib/{{ include "sflogs.vectorName" . }}

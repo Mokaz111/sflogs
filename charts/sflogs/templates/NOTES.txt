@@ -2,4 +2,5 @@ sflogs is available inside the cluster at:
   http://{{ include "sflogs.fullname" . }}:{{ .Values.service.port }}/select
 
 Vector collector enabled: {{ .Values.vector.enabled }}
-Vector writes with compression {{ .Values.vector.compression }} to /insert/elasticsearch/_bulk.
+Vector config ConfigMap: {{ .Values.vector.customConfigName }}
+Vector writes Elasticsearch bulk to /insert/elasticsearch/_bulk.

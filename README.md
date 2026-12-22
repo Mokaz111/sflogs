@@ -74,7 +74,7 @@ helm package charts/sflogs --destination dist
 helm install sflogs dist/sflogs-0.1.0.tgz --namespace logs --create-namespace
 ```
 
-安装后查询页是 `http://<release>-sflogs:9428/select`。把 `vector.enabled` 设为 `false` 可以只部署存储。镜像仓库、持久卷大小、Stream 字段、Vector 镜像和租户头在 `values.yaml` 里改。
+安装后查询页是 `http://<release>-sflogs:9428/select`。把 `vector.enabled` 设为 `false` 可以只部署存储。sflogs 的监听、数据目录、Stream 字段、WAL 和保留天数通过 StatefulSet 启动参数传入。Vector 的完整流水线在 `values.yaml` 的 `vector.customConfig`，Chart 把它写成 ConfigMap `vector-sflogs-config` 再挂到 `/etc/vector`。sink 没写 `endpoints` 时，会自动填成集群内的 `http://<fullname>:9428/insert/elasticsearch`。改采集配置就改 `vector.customConfig`；若要使用已有 ConfigMap，把它写进 `vector.existingConfigMaps`，并把 `vector.customConfigName` 改成另一个名字，避免 Chart 再生成默认 ConfigMap。
 
 - POST `/insert/jsonline`：每批 ≤32 MiB，每行 ≤1 MiB。`_stream_fields` 查询参数优先于同名请求头和命令行默认值。整批先解析，坏行返回 400 和行号。`_time` 支持 RFC3339、整数毫秒/微秒/纳秒，缺省取接收时间；`_msg` 缺省为空串。对象按点展开至 5 层，拒绝含字面点的路径分量和重复键。非规范整数（含 `-0`）、小数、指数及超出 i64 的数字作为原文字符串保存。写入请求可带 `Content-Encoding: zstd` 或 `gzip`，解压后仍不超过 32 MiB。`_msg_field`、`_time_field`、`ignore_fields` 可用查询参数或 `VL-Msg-Field`、`VL-Time-Field`、`VL-Ignore-Fields` 请求头指定；查询参数优先。映射字段按逗号列表取第一个非空值。`_time_field` 的 `"0"` 或 `0` 使用接收时间。
 - POST `/insert/loki/api/v1/push` 与 `/loki/api/v1/push`：Loki JSON push。Stream 标签写入对应字段并作为 Stream。
