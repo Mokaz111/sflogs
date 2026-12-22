@@ -115,6 +115,8 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
             query: query_pool,
             next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            live: Arc::new(std::sync::Mutex::new(live::LiveLog::default())),
+            metrics: Arc::new(metrics::Metrics::default()),
         });
         if !restart {
             send(&app, "/insert/jsonline", data, StatusCode::NO_CONTENT).await;
@@ -206,5 +208,172 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
         readers.join();
         writers.join();
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn facets_stats_status_metrics_and_export() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec!["app".into()],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveLog::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    send(
+        &app,
+        "/insert/jsonline",
+        r#"{"_time":1797552000000000001,"app":"cart","_msg":"ok","level":"info"}
+{"_time":1797552000000000001,"app":"cart","_msg":"again","level":null}
+{"_time":1797552000000000002,"app":"pay","_msg":"done"}"#,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let names = send(
+        &app,
+        "/select/logsql/field_names",
+        "query=*",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        names[0]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "level")
+    );
+    let values = send(
+        &app,
+        "/select/logsql/field_values",
+        "query=*&field=app",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        values[0]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["value"] == "cart")
+    );
+    let streams = send(&app, "/select/logsql/streams", "query=*", StatusCode::OK).await;
+    assert!(streams[0]["values"].as_array().unwrap().len() >= 2);
+    let stats = send(
+        &app,
+        "/select/logsql/stats_query",
+        r#"query=* | stats count()"#,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(!stats.is_empty());
+    let status = app
+        .clone()
+        .oneshot(Request::get("/api/v1/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    let metrics = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        to_bytes(metrics.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.contains("sf_ingest_rows_total"));
+    let export = send(
+        &app,
+        "/select/logsql/export",
+        "query=*&format=jsonl",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(export.len(), 3);
+    drop(app);
+    readers.join();
+    writers.join();
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_tail_follows_sequence_and_stops_when_dropped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec!["app".into()],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveLog::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let text = tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        stream.write_all(
+            b"POST /select/logsql/tail HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 7\r\n\r\nquery=*",
+        )?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut ingest = std::net::TcpStream::connect(addr)?;
+        let body = "{\"_time\":1797552000000000001,\"app\":\"cart\",\"_msg\":\"tail-one\"}\n{\"_time\":1797552000000000001,\"app\":\"cart\",\"_msg\":\"tail-two\"}";
+        ingest.write_all(
+            format!(
+                "POST /insert/jsonline HTTP/1.1\r\nHost: localhost\r\n_stream_fields: app\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )?;
+        let mut buf = vec![0u8; 4096];
+        let mut collected = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&collected);
+                    if text.contains("tail-one") && text.contains("tail-two") {
+                        return Ok(text.into_owned());
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(String::from_utf8_lossy(&collected).into_owned())
+    })
+    .await??;
+    assert!(text.contains("tail-one"), "{text}");
+    assert!(text.contains("tail-two"), "{text}");
+    assert!(text.contains("\"seq\":"), "{text}");
+    server.abort();
+    let _ = server.await;
+    drop(readers);
+    drop(writers);
     Ok(())
 }

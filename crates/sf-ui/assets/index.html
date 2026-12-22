@@ -9,19 +9,22 @@
     body { margin: 0; background: #0f1419; color: #e7ecf1; }
     header { padding: 16px 20px; border-bottom: 1px solid #2a3440; }
     h1 { margin: 0 0 12px; font-size: 20px; }
-    form { display: flex; gap: 8px; flex-wrap: wrap; }
+    form, .toolbar, .layout { display: flex; gap: 8px; flex-wrap: wrap; }
     input, select, button { font: inherit; padding: 8px 10px; border-radius: 6px; border: 1px solid #3a4654; background: #182028; color: inherit; }
     input[name=query] { flex: 1; min-width: 240px; }
     main { padding: 16px 20px 32px; }
-    #hist { display: flex; align-items: flex-end; gap: 2px; height: 88px; margin: 12px 0 16px; }
-    #hist span { flex: 1; background: #3d8bfd; min-height: 2px; }
-    .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
-    .group { border: 1px solid #2a3440; border-radius: 8px; margin-bottom: 10px; }
-    .group h2 { margin: 0; padding: 8px 10px; font-size: 14px; background: #182028; }
+    #hist, #chart { display: flex; align-items: flex-end; gap: 2px; height: 88px; margin: 12px 0 16px; }
+    #hist span, #chart span { flex: 1; background: #3d8bfd; min-height: 2px; }
+    .group, aside, #node { border: 1px solid #2a3440; border-radius: 8px; margin-bottom: 10px; }
+    .group h2, aside h2, #node h2 { margin: 0; padding: 8px 10px; font-size: 14px; background: #182028; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     td, th { border-top: 1px solid #2a3440; padding: 6px 8px; text-align: left; vertical-align: top; }
     .msg { white-space: pre-wrap; }
-    #status { color: #9fb0c0; margin: 8px 0; }
+    #status, .muted { color: #9fb0c0; margin: 8px 0; }
+    aside { width: 240px; padding-bottom: 8px; }
+    aside button { display: block; width: calc(100% - 16px); margin: 4px 8px; text-align: left; }
+    #out { flex: 1; min-width: 280px; }
+    .layout { align-items: flex-start; }
   </style>
 </head>
 <body>
@@ -39,24 +42,45 @@
         <option value="all">全部</option>
       </select>
       <button type="submit">查询</button>
+      <button type="button" id="tail">Live Tail</button>
+      <button type="button" id="stop" hidden>停止 Tail</button>
     </form>
   </header>
   <main>
     <div id="status">输入查询后执行。</div>
+    <div id="diag" class="muted"></div>
     <div id="hist" aria-label="命中直方图"></div>
+    <div id="chart" aria-label="Stats 图" hidden></div>
     <div class="toolbar">
       <button type="button" data-view="stream">按 Stream</button>
       <button type="button" data-view="table">表格</button>
+      <button type="button" data-view="stats">Stats</button>
+      <button type="button" id="export-jsonl">导出 JSONL</button>
+      <button type="button" id="export-csv">导出 CSV</button>
+      <button type="button" id="export-parquet">导出 Parquet</button>
+      <button type="button" id="show-status">节点状态</button>
     </div>
-    <div id="out"></div>
+    <div class="layout">
+      <aside>
+        <h2>字段</h2>
+        <div id="fields"></div>
+        <h2>Stream</h2>
+        <div id="streams"></div>
+      </aside>
+      <div id="out"></div>
+    </div>
+    <section id="node" hidden></section>
   </main>
   <script>
     const form = document.getElementById("q");
     const out = document.getElementById("out");
     const hist = document.getElementById("hist");
+    const chart = document.getElementById("chart");
     const status = document.getElementById("status");
+    const diag = document.getElementById("diag");
     let rows = [];
     let view = "stream";
+    let tailAbort = null;
 
     function timeText(line) {
       const match = line.match(/"_time":(-?\d+)/);
@@ -71,19 +95,44 @@
       });
     }
 
-    function drawHist(hits) {
-      hist.replaceChildren();
-      const max = Math.max(1, ...hits.map((h) => h.count));
+    function fullQuery() {
+      const query = form.query.value.trim() || "*";
+      const range = form.range.value;
+      return range === "all" || query.includes("_time:") ? query : "_time:" + range + " " + query;
+    }
+
+    function drawHist(el, hits, key) {
+      el.replaceChildren();
+      const max = Math.max(1, ...hits.map((h) => h[key] || h.count || 0));
       for (const hit of hits) {
         const bar = document.createElement("span");
-        bar.style.height = Math.max(2, Math.round(hit.count / max * 88)) + "px";
-        bar.title = hit.count + " @ " + hit.start;
-        hist.append(bar);
+        const value = hit[key] || hit.count || 0;
+        bar.style.height = Math.max(2, Math.round(value / max * 88)) + "px";
+        bar.title = value + " @ " + (hit.start || hit._time_text || "");
+        el.append(bar);
       }
     }
 
     function draw() {
       out.replaceChildren();
+      if (view === "stats") {
+        const table = document.createElement("table");
+        table.innerHTML = "<thead><tr><th>_time</th><th>字段</th></tr></thead>";
+        const body = document.createElement("tbody");
+        for (const row of rows) {
+          const tr = document.createElement("tr");
+          const copy = Object.assign({}, row);
+          delete copy._time_text;
+          copy._time = row._time_text;
+          tr.innerHTML = "<td></td><td class='msg'></td>";
+          tr.children[0].textContent = row._time_text;
+          tr.children[1].textContent = JSON.stringify(copy);
+          body.append(tr);
+        }
+        table.append(body);
+        out.append(table);
+        return;
+      }
       if (view === "table") {
         const table = document.createElement("table");
         table.innerHTML = "<thead><tr><th>_time</th><th>_stream</th><th>_msg</th></tr></thead>";
@@ -122,25 +171,156 @@
       }
     }
 
+    async function loadFacets(full) {
+      const body = new URLSearchParams({ query: full });
+      const [names, streams] = await Promise.all([
+        fetch("/select/logsql/field_names", { method: "POST", body }),
+        fetch("/select/logsql/streams", { method: "POST", body }),
+      ]);
+      const nameJson = names.ok ? await names.json() : { values: [] };
+      const streamJson = streams.ok ? await streams.json() : { values: [] };
+      const fields = document.getElementById("fields");
+      const streamBox = document.getElementById("streams");
+      fields.replaceChildren();
+      streamBox.replaceChildren();
+      for (const item of (nameJson.values || []).slice(0, 12)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = item.name + " · " + item.hits;
+        button.onclick = async () => {
+          const values = await fetch("/select/logsql/field_values", {
+            method: "POST",
+            body: new URLSearchParams({ query: full, field: item.name, limit: "8" }),
+          });
+          const json = values.ok ? await values.json() : { values: [] };
+          status.textContent = item.name + ": " + (json.values || []).map((v) => v.value + "×" + v.hits).join(", ");
+        };
+        fields.append(button);
+      }
+      for (const item of (streamJson.values || []).slice(0, 12)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = item.stream + " · " + item.hits;
+        button.onclick = () => { form.query.value = item.stream; run(); };
+        streamBox.append(button);
+      }
+    }
+
     async function run() {
+      stopTail();
       const query = form.query.value.trim() || "*";
-      const range = form.range.value;
-      const full = range === "all" || query.includes("_time:") ? query : "_time:" + range + " " + query;
+      const full = fullQuery();
+      const stats = query.includes("| stats");
       status.textContent = "查询中…";
       const body = new URLSearchParams({ query: full, limit: "1000" });
-      const [logs, hits] = await Promise.all([
-        fetch("/select/logsql/query", { method: "POST", body }),
-        fetch("/select/logsql/hits", { method: "POST", body: new URLSearchParams({ query: full, step: "1m" }) }),
-      ]);
+      const logs = await fetch(stats ? "/select/logsql/stats_query" : "/select/logsql/query", { method: "POST", body });
       if (!logs.ok) throw new Error(await logs.text());
+      const queryId = logs.headers.get("x-query-id");
       rows = parseRows(await logs.text());
+      const hits = await fetch("/select/logsql/hits", { method: "POST", body: new URLSearchParams({ query: full, step: "1m" }) });
       const hitJson = hits.ok ? await hits.json() : { hits: [] };
-      drawHist(hitJson.hits || []);
+      drawHist(hist, hitJson.hits || [], "count");
+      if (stats) {
+        view = "stats";
+        chart.hidden = false;
+        const range = await fetch("/select/logsql/stats_query_range", {
+          method: "POST",
+          body: new URLSearchParams({ query: full, step: "1m" }),
+        });
+        const text = range.ok ? await range.text() : "";
+        const points = text.trim().startsWith("{") && text.includes("\"values\"")
+          ? (JSON.parse(text).values || [])
+          : parseRows(text);
+        drawHist(chart, points, points[0] && points[0].count != null ? "count" : "hits");
+      } else {
+        chart.hidden = true;
+      }
       status.textContent = rows.length + " 行";
+      if (queryId) {
+        const info = await fetch("/select/logsql/query_stats?id=" + encodeURIComponent(queryId));
+        if (info.ok) {
+          const json = await info.json();
+          diag.textContent = "查询 " + json.id + " · " + json.rows + " 行 · " + json.elapsed_ms + " ms";
+        }
+      }
       draw();
+      await loadFacets(full);
       const url = new URL(location.href);
       url.searchParams.set("query", query);
       history.replaceState(null, "", url);
+    }
+
+    function stopTail() {
+      if (tailAbort) tailAbort.abort();
+      tailAbort = null;
+      document.getElementById("tail").hidden = false;
+      document.getElementById("stop").hidden = true;
+    }
+
+    async function startTail() {
+      stopTail();
+      view = "stream";
+      tailAbort = new AbortController();
+      document.getElementById("tail").hidden = true;
+      document.getElementById("stop").hidden = false;
+      status.textContent = "Live Tail 中…";
+      const response = await fetch("/select/logsql/tail", {
+        method: "POST",
+        body: new URLSearchParams({ query: fullQuery() }),
+        signal: tailAbort.signal,
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      rows = [];
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line) continue;
+          const row = JSON.parse(line);
+          row._time_text = timeText(line);
+          rows.push(row);
+          if (rows.length > 500) rows.shift();
+        }
+        status.textContent = "Live Tail · " + rows.length + " 行";
+        draw();
+      }
+    }
+
+    async function download(format) {
+      const response = await fetch("/select/logsql/export", {
+        method: "POST",
+        body: new URLSearchParams({ query: fullQuery(), format }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "sflogs." + (format === "jsonl" ? "jsonl" : format);
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    async function showStatus() {
+      const response = await fetch("/api/v1/status");
+      if (!response.ok) throw new Error(await response.text());
+      const json = await response.json();
+      const node = document.getElementById("node");
+      node.hidden = false;
+      node.replaceChildren();
+      const title = document.createElement("h2");
+      title.textContent = "节点状态";
+      node.append(title);
+      const pre = document.createElement("pre");
+      pre.style.padding = "8px 10px";
+      pre.textContent = JSON.stringify(json, null, 2);
+      node.append(pre);
     }
 
     form.addEventListener("submit", (event) => {
@@ -150,6 +330,12 @@
     document.querySelectorAll("[data-view]").forEach((button) => {
       button.addEventListener("click", () => { view = button.dataset.view; draw(); });
     });
+    document.getElementById("tail").onclick = () => startTail().catch((error) => { status.textContent = String(error); });
+    document.getElementById("stop").onclick = stopTail;
+    document.getElementById("export-jsonl").onclick = () => download("jsonl").catch((error) => { status.textContent = String(error); });
+    document.getElementById("export-csv").onclick = () => download("csv").catch((error) => { status.textContent = String(error); });
+    document.getElementById("export-parquet").onclick = () => download("parquet").catch((error) => { status.textContent = String(error); });
+    document.getElementById("show-status").onclick = () => showStatus().catch((error) => { status.textContent = String(error); });
     const initial = new URLSearchParams(location.search).get("query");
     if (initial) form.query.value = initial;
   </script>

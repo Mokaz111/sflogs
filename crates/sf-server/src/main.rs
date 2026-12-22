@@ -4,6 +4,9 @@
 
 mod execute;
 mod http;
+mod http_m4;
+mod live;
+mod metrics;
 mod pool;
 #[cfg(test)]
 mod tests;
@@ -38,6 +41,8 @@ struct App {
     query: Pool,
     next_query: Arc<std::sync::atomic::AtomicU64>,
     stats: Arc<Mutex<VecDeque<QueryStats>>>,
+    live: live::SharedLive,
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl App {
@@ -77,6 +82,36 @@ fn router(app: App) -> Router {
         .route("/select/logsql/query", get(http::query).post(http::query))
         .route("/select/logsql/hits", get(http::hits).post(http::hits))
         .route("/select/logsql/query_stats", get(http::query_stats))
+        .route(
+            "/select/logsql/field_names",
+            get(http_m4::field_names).post(http_m4::field_names),
+        )
+        .route(
+            "/select/logsql/field_values",
+            get(http_m4::field_values).post(http_m4::field_values),
+        )
+        .route(
+            "/select/logsql/streams",
+            get(http_m4::streams).post(http_m4::streams),
+        )
+        .route(
+            "/select/logsql/stats_query",
+            get(http_m4::stats_query).post(http_m4::stats_query),
+        )
+        .route(
+            "/select/logsql/stats_query_range",
+            get(http_m4::stats_query_range).post(http_m4::stats_query_range),
+        )
+        .route(
+            "/select/logsql/tail",
+            get(http_m4::tail).post(http_m4::tail),
+        )
+        .route(
+            "/select/logsql/export",
+            get(http_m4::export).post(http_m4::export),
+        )
+        .route("/api/v1/status", get(http_m4::status))
+        .route("/metrics", get(http_m4::metrics))
         .route("/internal/force_flush", post(http::flush))
         .route("/internal/compact", post(http::compact))
         .layer(DefaultBodyLimit::max(32 << 20))
@@ -100,7 +135,96 @@ async fn shutdown() {
     tokio::signal::ctrl_c().await.expect("Ctrl-C listener");
 }
 
+fn export_cli(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut args = args;
+    let mut dir = "sflogs-data".to_owned();
+    let mut query = "*".to_owned();
+    let mut from = None::<String>;
+    let mut to = None::<String>;
+    let mut out = "dump.parquet".to_owned();
+    let mut format = "parquet".to_owned();
+    while let Some(flag) = args.next() {
+        if flag == "--help" || flag == "-h" {
+            println!(
+                "sflogs export [--data-dir PATH] [--from TIME] [--to TIME] [--query LOGSQL] [--out PATH] [--format parquet|jsonl|csv]"
+            );
+            return Ok(());
+        }
+        let value = args
+            .next()
+            .with_context(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--data-dir" => dir = value,
+            "--from" => from = Some(value),
+            "--to" => to = Some(value),
+            "--query" => query = value,
+            "--out" => out = value,
+            "--format" => format = value,
+            _ => bail!("unknown flag {flag}"),
+        }
+    }
+    let storage = Storage::open(&dir, 1)?;
+    let mut plan = sf_query::Query::parse(&query, http::now())?;
+    if let Some(start) = from {
+        plan.range.start = plan.range.start.max(sf_ingest::parse_timestamp(&start)?);
+    }
+    if let Some(end) = to {
+        plan.range.end = plan.range.end.min(sf_ingest::parse_timestamp(&end)?);
+    }
+    plan.pipes.clear();
+    plan.limit = None;
+    let ctx = execute::QueryContext {
+        deadline: std::time::Instant::now() + Duration::from_secs(30),
+        cancelled: &|| false,
+    };
+    let rows = execute::collect_rows(execute::QueryNodeExecutor::execute_plan(
+        &storage, &plan, &ctx,
+    )?)?;
+    match format.as_str() {
+        "jsonl" => {
+            let mut bytes = Vec::new();
+            for row in &rows {
+                bytes.extend(sf_query::render_fields(row.time, &row.labels, &row.fields)?);
+            }
+            std::fs::write(&out, bytes)?;
+        }
+        "csv" => {
+            let mut text = String::from("_time,_stream,_msg\n");
+            for row in &rows {
+                let msg = match row.fields.get("_msg") {
+                    Some(sf_types::ScalarValue::Utf8(value)) => value.replace('"', "\"\""),
+                    _ => String::new(),
+                };
+                text.push_str(&format!(
+                    "{},\"{}\",\"{}\"\n",
+                    row.time,
+                    sf_types::canonical_stream(&row.labels).replace('"', "\"\""),
+                    msg
+                ));
+            }
+            std::fs::write(&out, text)?;
+        }
+        "parquet" => {
+            #[cfg(feature = "parquet-export")]
+            {
+                sf_export::write_parquet(std::path::Path::new(&out), rows)?;
+            }
+            #[cfg(not(feature = "parquet-export"))]
+            {
+                let _ = rows;
+                bail!("rebuild with --features parquet-export");
+            }
+        }
+        other => bail!("unsupported export format {other}"),
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("export") {
+        return export_cli(args);
+    }
     let mut args = env::args().skip(1);
     let mut dir = "sflogs-data".to_owned();
     let mut listen = "127.0.0.1:9428".to_owned();
@@ -114,7 +238,7 @@ fn main() -> Result<()> {
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!(
-                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N] [--max-ingest-memory BYTES]"
+                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N] [--max-ingest-memory BYTES]\nsflogs export [--data-dir PATH] [--from TIME] [--to TIME] [--query LOGSQL] [--out PATH] [--format parquet|jsonl|csv]"
             );
             return Ok(());
         }
@@ -151,6 +275,8 @@ fn main() -> Result<()> {
         query,
         next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         stats: Arc::new(Mutex::new(VecDeque::new())),
+        live: Arc::new(Mutex::new(live::LiveLog::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
     };
     let runtime = tokio::runtime::Runtime::new()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind(listen))?;

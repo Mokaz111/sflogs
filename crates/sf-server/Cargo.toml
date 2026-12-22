@@ -20,12 +20,14 @@ sf-query.workspace = true
 sf-storage.workspace = true
 sf-types.workspace = true
 sf-ui = { workspace = true, optional = true }
+sf-export = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-stream.workspace = true
 
 [features]
 default = ["ui"]
 ui = ["dep:sf-ui"]
+parquet-export = ["dep:sf-export"]
 
 [dev-dependencies]
 tempfile.workspace = true
