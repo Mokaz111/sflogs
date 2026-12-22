@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod json;
+mod loki;
+mod otlp;
+
+pub use loki::parse_loki;
+pub use otlp::parse_otlp;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Serialize;

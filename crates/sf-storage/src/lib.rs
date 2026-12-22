@@ -32,6 +32,20 @@ pub type PartId = String;
 pub type StreamMatcher = (String, String);
 const TARGET_BYTES: u64 = 16 << 20;
 
+fn default_ingest_budget() -> u64 {
+    #[cfg(unix)]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/meminfo")
+            && let Some(line) = text.lines().find(|line| line.starts_with("MemTotal:"))
+            && let Some(kb) = line.split_whitespace().nth(1)
+            && let Ok(kb) = kb.parse::<u64>()
+        {
+            return (kb.saturating_mul(1024) / 4).max(16 << 20);
+        }
+    }
+    256 << 20
+}
+
 pub fn day_key(ns: i64) -> DayKey {
     // The time crate's representable range contains every signed i64 nanosecond.
     let (y, m, d) = OffsetDateTime::from_unix_timestamp_nanos(ns.into())
@@ -100,6 +114,7 @@ pub struct Storage {
     flush_guard: Mutex<()>,
     publish_guard: Mutex<()>,
     maintenance: Maintenance,
+    ingest_budget: AtomicU64,
     retired: Mutex<Vec<Retired>>,
     retired_parts: Mutex<Vec<Arc<NativePart>>>,
     // Keep the exclusive lock until after the WAL writer is dropped.
@@ -132,6 +147,7 @@ impl Storage {
             applied: AtomicU64::new(0),
             checkpoint: AtomicU64::new(0),
             maintenance: Maintenance::default(),
+            ingest_budget: AtomicU64::new(default_ingest_budget()),
             shards: (0..shard_count).map(|_| Mutex::default()).collect(),
             next_shard: AtomicUsize::new(0),
             frozen: Mutex::default(),
@@ -175,13 +191,19 @@ impl Storage {
             !self.maintenance.disk_full(&self.root),
             "disk high water mark"
         );
-        let _guard = self.boundary.read().unwrap();
-        let lsn = self
-            .wal
-            .as_ref()
-            .context("recovery incomplete")?
-            .append(&rows)?;
-        Ok(self.enqueue(rows, lsn))
+        self.wait_for_ingest_budget()?;
+        let shard_full = {
+            let _guard = self.boundary.read().unwrap();
+            let lsn = self
+                .wal
+                .as_ref()
+                .context("recovery incomplete")?
+                .append(&rows)?;
+            self.enqueue(rows, lsn)
+        };
+        // Measure ingest memory only after releasing the append/rotate fence.
+        // `rotate` takes `frozen` then `boundary`, so the reverse order deadlocks.
+        Ok(shard_full || self.ingest_memory() * 5 >= self.ingest_budget() * 4)
     }
 
     fn enqueue(&self, rows: Vec<InputRecord>, lsn: u64) -> bool {
@@ -192,6 +214,54 @@ impl Storage {
         }
         self.applied.fetch_max(lsn, Ordering::Release);
         shard.bytes >= TARGET_BYTES
+    }
+
+    pub fn set_ingest_budget(&self, bytes: u64) {
+        self.ingest_budget.store(bytes.max(1), Ordering::Release);
+    }
+
+    pub fn ingest_budget(&self) -> u64 {
+        self.ingest_budget.load(Ordering::Acquire)
+    }
+
+    pub fn ingest_memory(&self) -> u64 {
+        let shards: u64 = self
+            .shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().bytes)
+            .sum();
+        let frozen: u64 = self
+            .frozen
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .map(|(row, _)| row.raw_bytes)
+            .sum();
+        let memory: u64 = self
+            .days
+            .read()
+            .unwrap()
+            .values()
+            .flat_map(|day| day.memory.iter())
+            .map(|part| part.meta.raw_bytes)
+            .sum();
+        shards.saturating_add(frozen).saturating_add(memory)
+    }
+
+    fn wait_for_ingest_budget(&self) -> Result<()> {
+        let budget = self.ingest_budget();
+        if self.ingest_memory() < budget {
+            return Ok(());
+        }
+        self.freeze()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.ingest_memory() >= budget {
+            ensure!(std::time::Instant::now() < deadline, "ingest memory budget");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.freeze()?;
+        }
+        Ok(())
     }
 
     pub fn freeze(&self) -> Result<()> {

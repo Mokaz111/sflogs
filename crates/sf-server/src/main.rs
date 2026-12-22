@@ -16,7 +16,19 @@ use axum::{
 };
 use pool::Pool;
 use sf_storage::{Storage, WalMode};
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    env,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+#[derive(Clone, Debug)]
+pub struct QueryStats {
+    pub id: String,
+    pub rows: u64,
+    pub elapsed_ms: u64,
+}
 
 #[derive(Clone)]
 struct App {
@@ -24,17 +36,54 @@ struct App {
     stream_fields: Vec<String>,
     ingest: Pool,
     query: Pool,
+    next_query: Arc<std::sync::atomic::AtomicU64>,
+    stats: Arc<Mutex<VecDeque<QueryStats>>>,
+}
+
+impl App {
+    fn next_query_id(&self) -> String {
+        self.next_query
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string()
+    }
+
+    fn remember(&self, stats: QueryStats) {
+        let mut guard = self.stats.lock().unwrap();
+        guard.push_back(stats);
+        while guard.len() > 128 {
+            guard.pop_front();
+        }
+    }
+
+    fn lookup(&self, id: &str) -> Option<QueryStats> {
+        self.stats
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|stats| stats.id == id)
+            .cloned()
+    }
 }
 
 fn router(app: App) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { "ok\n" }))
         .route("/insert/jsonline", post(http::insert))
+        .route("/insert/loki/api/v1/push", post(http::insert_loki))
+        .route("/loki/api/v1/push", post(http::insert_loki))
+        .route("/insert/opentelemetry/v1/logs", post(http::insert_otlp))
+        .route("/v1/logs", post(http::insert_otlp))
         .route("/select/logsql/query", get(http::query).post(http::query))
+        .route("/select/logsql/hits", get(http::hits).post(http::hits))
+        .route("/select/logsql/query_stats", get(http::query_stats))
         .route("/internal/force_flush", post(http::flush))
         .route("/internal/compact", post(http::compact))
         .layer(DefaultBodyLimit::max(32 << 20))
-        .with_state(app)
+        .with_state(app);
+    #[cfg(feature = "ui")]
+    let router = router.merge(sf_ui::router());
+    router
 }
 
 async fn shutdown() {
@@ -61,10 +110,11 @@ fn main() -> Result<()> {
     let mut interval = 5u64;
     let mut wal = WalMode::default();
     let mut retention_days = 7u64;
+    let mut max_ingest_memory = None::<u64>;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!(
-                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N]"
+                "sflogs [--listen HOST:PORT] [--data-dir PATH] [--stream-fields app,host] [--shards N] [--flush-interval SECONDS] [--wal none|async|group_commit|sync] [--retention-days N] [--max-ingest-memory BYTES]"
             );
             return Ok(());
         }
@@ -79,6 +129,7 @@ fn main() -> Result<()> {
             "--flush-interval" => interval = value.parse()?,
             "--wal" => wal = value.parse()?,
             "--retention-days" => retention_days = value.parse()?,
+            "--max-ingest-memory" => max_ingest_memory = Some(value.parse()?),
             _ => bail!("unknown flag {flag}"),
         }
     }
@@ -88,6 +139,9 @@ fn main() -> Result<()> {
     );
     let storage = Arc::new(Storage::open_with_wal(dir, shards, wal)?);
     storage.set_retention_days(retention_days);
+    if let Some(bytes) = max_ingest_memory {
+        storage.set_ingest_budget(bytes);
+    }
     let (ingest, writers) = Pool::new("ingest", workers)?;
     let (query, readers) = Pool::new("query", workers)?;
     let app = App {
@@ -95,6 +149,8 @@ fn main() -> Result<()> {
         stream_fields,
         ingest,
         query,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(Mutex::new(VecDeque::new())),
     };
     let runtime = tokio::runtime::Runtime::new()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind(listen))?;

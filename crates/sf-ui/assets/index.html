@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sflogs</title>
+  <style>
+    :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+    body { margin: 0; background: #0f1419; color: #e7ecf1; }
+    header { padding: 16px 20px; border-bottom: 1px solid #2a3440; }
+    h1 { margin: 0 0 12px; font-size: 20px; }
+    form { display: flex; gap: 8px; flex-wrap: wrap; }
+    input, select, button { font: inherit; padding: 8px 10px; border-radius: 6px; border: 1px solid #3a4654; background: #182028; color: inherit; }
+    input[name=query] { flex: 1; min-width: 240px; }
+    main { padding: 16px 20px 32px; }
+    #hist { display: flex; align-items: flex-end; gap: 2px; height: 88px; margin: 12px 0 16px; }
+    #hist span { flex: 1; background: #3d8bfd; min-height: 2px; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
+    .group { border: 1px solid #2a3440; border-radius: 8px; margin-bottom: 10px; }
+    .group h2 { margin: 0; padding: 8px 10px; font-size: 14px; background: #182028; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    td, th { border-top: 1px solid #2a3440; padding: 6px 8px; text-align: left; vertical-align: top; }
+    .msg { white-space: pre-wrap; }
+    #status { color: #9fb0c0; margin: 8px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>sflogs</h1>
+    <form id="q">
+      <input name="query" value="*" aria-label="LogsQL">
+      <select name="range" aria-label="时间范围">
+        <option value="5m">5m</option>
+        <option value="15m" selected>15m</option>
+        <option value="1h">1h</option>
+        <option value="6h">6h</option>
+        <option value="24h">24h</option>
+        <option value="7d">7d</option>
+        <option value="all">全部</option>
+      </select>
+      <button type="submit">查询</button>
+    </form>
+  </header>
+  <main>
+    <div id="status">输入查询后执行。</div>
+    <div id="hist" aria-label="命中直方图"></div>
+    <div class="toolbar">
+      <button type="button" data-view="stream">按 Stream</button>
+      <button type="button" data-view="table">表格</button>
+    </div>
+    <div id="out"></div>
+  </main>
+  <script>
+    const form = document.getElementById("q");
+    const out = document.getElementById("out");
+    const hist = document.getElementById("hist");
+    const status = document.getElementById("status");
+    let rows = [];
+    let view = "stream";
+
+    function timeText(line) {
+      const match = line.match(/"_time":(-?\d+)/);
+      return match ? match[1] : "";
+    }
+
+    function parseRows(text) {
+      return text.split("\n").filter(Boolean).map((line) => {
+        const row = JSON.parse(line);
+        row._time_text = timeText(line);
+        return row;
+      });
+    }
+
+    function drawHist(hits) {
+      hist.replaceChildren();
+      const max = Math.max(1, ...hits.map((h) => h.count));
+      for (const hit of hits) {
+        const bar = document.createElement("span");
+        bar.style.height = Math.max(2, Math.round(hit.count / max * 88)) + "px";
+        bar.title = hit.count + " @ " + hit.start;
+        hist.append(bar);
+      }
+    }
+
+    function draw() {
+      out.replaceChildren();
+      if (view === "table") {
+        const table = document.createElement("table");
+        table.innerHTML = "<thead><tr><th>_time</th><th>_stream</th><th>_msg</th></tr></thead>";
+        const body = document.createElement("tbody");
+        for (const row of rows) {
+          const tr = document.createElement("tr");
+          tr.innerHTML = "<td></td><td></td><td class='msg'></td>";
+          tr.children[0].textContent = row._time_text;
+          tr.children[1].textContent = row._stream || "";
+          tr.children[2].textContent = row._msg || "";
+          body.append(tr);
+        }
+        table.append(body);
+        out.append(table);
+        return;
+      }
+      const groups = new Map();
+      for (const row of rows) {
+        const key = row._stream || "";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(row);
+      }
+      for (const [stream, items] of groups) {
+        const box = document.createElement("section");
+        box.className = "group";
+        const title = document.createElement("h2");
+        title.textContent = stream + " · " + items.length;
+        box.append(title);
+        for (const row of items) {
+          const line = document.createElement("div");
+          line.style.padding = "6px 10px";
+          line.textContent = row._time_text + "  " + (row._msg || "");
+          box.append(line);
+        }
+        out.append(box);
+      }
+    }
+
+    async function run() {
+      const query = form.query.value.trim() || "*";
+      const range = form.range.value;
+      const full = range === "all" || query.includes("_time:") ? query : "_time:" + range + " " + query;
+      status.textContent = "查询中…";
+      const body = new URLSearchParams({ query: full, limit: "1000" });
+      const [logs, hits] = await Promise.all([
+        fetch("/select/logsql/query", { method: "POST", body }),
+        fetch("/select/logsql/hits", { method: "POST", body: new URLSearchParams({ query: full, step: "1m" }) }),
+      ]);
+      if (!logs.ok) throw new Error(await logs.text());
+      rows = parseRows(await logs.text());
+      const hitJson = hits.ok ? await hits.json() : { hits: [] };
+      drawHist(hitJson.hits || []);
+      status.textContent = rows.length + " 行";
+      draw();
+      const url = new URL(location.href);
+      url.searchParams.set("query", query);
+      history.replaceState(null, "", url);
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      run().catch((error) => { status.textContent = String(error); });
+    });
+    document.querySelectorAll("[data-view]").forEach((button) => {
+      button.addEventListener("click", () => { view = button.dataset.view; draw(); });
+    });
+    const initial = new URLSearchParams(location.search).get("query");
+    if (initial) form.query.value = initial;
+  </script>
+</body>
+</html>

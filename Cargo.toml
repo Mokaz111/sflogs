@@ -16,6 +16,7 @@ sf-query = { path = "crates/sf-query" }
 sf-storage = { path = "crates/sf-storage" }
 sf-index = { path = "crates/sf-index" }
 sf-wal = { path = "crates/sf-wal" }
+sf-ui = { path = "crates/sf-ui" }
 regex = "1.13.2"
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 anyhow = "1.0.105"
