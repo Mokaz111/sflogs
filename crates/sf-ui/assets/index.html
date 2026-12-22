@@ -5,25 +5,39 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>sflogs</title>
   <style>
-    :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-    body { margin: 0; background: #0f1419; color: #e7ecf1; }
-    header { padding: 16px 20px; border-bottom: 1px solid #2a3440; }
-    h1 { margin: 0 0 12px; font-size: 20px; }
+    :root {
+      color-scheme: light;
+      font-family: ui-sans-serif, system-ui, sans-serif;
+      --bg: #f4f8fc;
+      --surface: #ffffff;
+      --line: #d7e3f0;
+      --text: #1b2838;
+      --muted: #5b6b7c;
+      --blue: #2f6fed;
+      --blue-soft: #e8f1ff;
+    }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    header { padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+    h1 { margin: 0 0 12px; font-size: 20px; font-weight: 650; }
     form, .toolbar, .layout { display: flex; gap: 8px; flex-wrap: wrap; }
-    input, select, button { font: inherit; padding: 8px 10px; border-radius: 6px; border: 1px solid #3a4654; background: #182028; color: inherit; }
+    input, select, button { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: inherit; }
+    input:focus, select:focus, button:focus { outline: 2px solid #b9d0fb; outline-offset: 1px; }
+    button { cursor: pointer; }
+    button[type=submit] { background: var(--blue); border-color: var(--blue); color: #fff; }
     input[name=query] { flex: 1; min-width: 240px; }
     main { padding: 16px 20px 32px; }
-    #hist, #chart { display: flex; align-items: flex-end; gap: 2px; height: 88px; margin: 12px 0 16px; }
-    #hist span, #chart span { flex: 1; background: #3d8bfd; min-height: 2px; }
-    .group, aside, #node { border: 1px solid #2a3440; border-radius: 8px; margin-bottom: 10px; }
-    .group h2, aside h2, #node h2 { margin: 0; padding: 8px 10px; font-size: 14px; background: #182028; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    td, th { border-top: 1px solid #2a3440; padding: 6px 8px; text-align: left; vertical-align: top; }
+    #hist, #chart { display: flex; align-items: flex-end; gap: 3px; height: 88px; margin: 12px 0 16px; padding: 10px 10px 8px; background: #ffffff; border: 1px solid #c9dcfa; border-radius: 10px; }
+    #hist span, #chart span { flex: 1; background: #3b82f6; min-height: 2px; border-radius: 3px 3px 0 0; }
+    .group, aside, #node { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; background: var(--surface); }
+    .group h2, aside h2, #node h2 { margin: 0; padding: 8px 10px; font-size: 14px; background: var(--blue-soft); color: #1e3a6e; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--surface); }
+    td, th { border-top: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
     .msg { white-space: pre-wrap; }
-    #status, .muted { color: #9fb0c0; margin: 8px 0; }
+    #status, .muted { color: var(--muted); margin: 8px 0; }
     aside { width: 240px; padding-bottom: 8px; }
-    aside button { display: block; width: calc(100% - 16px); margin: 4px 8px; text-align: left; }
+    aside button { display: block; width: calc(100% - 16px); margin: 4px 8px; text-align: left; background: #f8fbff; }
     #out { flex: 1; min-width: 280px; }
+    #node pre { margin: 0; background: #f8fbff; color: var(--text); }
     .layout { align-items: flex-start; }
   </style>
 </head>
