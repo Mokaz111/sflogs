@@ -7,8 +7,30 @@ use std::fmt;
 
 /// Signed Unix nanoseconds, UTC.
 pub type Timestamp = i64;
-/// Unique within one UTC day.
+/// Unique within one tenant and one UTC day.
 pub type StreamId = u64;
+
+/// VictoriaLogs-compatible tenant identity. Missing headers default to 0.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct TenantId {
+    pub account: u32,
+    pub project: u32,
+}
+
+impl TenantId {
+    pub const DEFAULT: Self = Self {
+        account: 0,
+        project: 0,
+    };
+}
+
+impl fmt::Display for TenantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.account, self.project)
+    }
+}
 pub type StreamLabels = BTreeMap<String, String>;
 pub type ColumnName = String;
 pub type SelectionVec = Vec<u32>;

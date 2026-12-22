@@ -1,11 +1,12 @@
-use super::{Day, day_key};
+use super::{Day, PartKey, day_key};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sf_format::{NativePart, PartitionDir};
+use sf_types::TenantId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize)]
@@ -115,7 +116,88 @@ fn load_day(dir: &Path, key: &str) -> Result<Day> {
     Ok(day)
 }
 
-pub(super) fn load(root: &Path) -> Result<(File, BTreeMap<String, Day>)> {
+pub(super) fn partition_dir(root: &Path, tenant: TenantId, day: &str) -> PathBuf {
+    root.join("tenants")
+        .join(tenant.account.to_string())
+        .join(tenant.project.to_string())
+        .join("partitions")
+        .join(day)
+}
+
+fn parse_id(name: &str) -> Result<u32> {
+    let id: u32 = name.parse().context("invalid tenant id")?;
+    ensure!(id.to_string() == name, "non-canonical tenant id");
+    Ok(id)
+}
+
+fn migrate_legacy(root: &Path) -> Result<()> {
+    let legacy = root.join("partitions");
+    let tenants = root.join("tenants");
+    let dest = partition_dir(root, TenantId::DEFAULT, "")
+        .parent()
+        .context("missing tenant parent")?
+        .to_owned();
+    if legacy.is_dir() && !tenants.exists() {
+        make_dir(&tenants)?;
+        make_dir(&tenants.join("0"))?;
+        make_dir(&dest)?;
+        fs::rename(&legacy, dest.join("partitions"))?;
+        sync_dir(&dest)?;
+        sync_dir(root)?;
+        atomic_json(&root.join("format_version"), &2)?;
+        return Ok(());
+    }
+    if legacy.is_dir() && tenants.is_dir() && !dest.join("partitions").exists() {
+        make_dir(&dest)?;
+        fs::rename(&legacy, dest.join("partitions"))?;
+        sync_dir(&dest)?;
+        sync_dir(root)?;
+        atomic_json(&root.join("format_version"), &2)?;
+        return Ok(());
+    }
+    ensure!(
+        !legacy.exists(),
+        "legacy partitions/ coexists with tenants/"
+    );
+    if !tenants.exists() {
+        make_dir(&tenants)?;
+    }
+    atomic_json(&root.join("format_version"), &2)?;
+    Ok(())
+}
+
+fn load_tenant_days(
+    root: &Path,
+    tenant: TenantId,
+    days: &mut BTreeMap<PartKey, Day>,
+) -> Result<()> {
+    let partitions = partition_dir(root, tenant, "")
+        .parent()
+        .unwrap()
+        .join("partitions");
+    if !partitions.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&partitions)? {
+        let entry = entry?;
+        let key = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid day"))?;
+        ensure!(
+            entry.file_type()?.is_dir()
+                && key.len() == 8
+                && key.bytes().all(|b| b.is_ascii_digit()),
+            "invalid partition"
+        );
+        let day = load_day(&entry.path(), &key)
+            .with_context(|| format!("load partition {tenant}/{key}"))?;
+        days.insert((tenant, key), day);
+    }
+    Ok(())
+}
+
+pub(super) fn load(root: &Path) -> Result<(File, BTreeMap<PartKey, Day>)> {
     fs::create_dir_all(root)?;
     let lock = File::options()
         .create(true)
@@ -130,12 +212,21 @@ pub(super) fn load(root: &Path) -> Result<(File, BTreeMap<String, Day>)> {
             fs::read_dir(root)?.all(|e| e.is_ok_and(|e| e.file_name() == "LOCK")),
             "refusing unversioned non-empty data directory"
         );
-        atomic_json(&version, &1)?;
+        atomic_json(&version, &2)?;
+        make_dir(&root.join("tenants"))?;
     }
-    ensure!(
-        fs::read_to_string(version)?.trim() == "1",
-        "unsupported format version"
-    );
+    let text = fs::read_to_string(&version)?;
+    match text.trim() {
+        "1" => migrate_legacy(root)?,
+        "2" => {
+            ensure!(
+                !root.join("partitions").exists(),
+                "legacy partitions/ remains after format_version 2"
+            );
+            make_dir(&root.join("tenants"))?;
+        }
+        _ => anyhow::bail!("unsupported format version"),
+    }
     let tmp = root.join("tmp");
     make_dir(&tmp)?;
     for entry in fs::read_dir(&tmp)? {
@@ -146,23 +237,28 @@ pub(super) fn load(root: &Path) -> Result<(File, BTreeMap<String, Day>)> {
             fs::remove_file(entry.path())?;
         }
     }
-    let partitions = root.join("partitions");
-    make_dir(&partitions)?;
     let mut days = BTreeMap::new();
-    for entry in fs::read_dir(partitions)? {
-        let entry = entry?;
-        let key = entry
+    for account in fs::read_dir(root.join("tenants"))? {
+        let account = account?;
+        let account_name = account
             .file_name()
             .into_string()
-            .map_err(|_| anyhow::anyhow!("invalid day"))?;
-        ensure!(
-            entry.file_type()?.is_dir()
-                && key.len() == 8
-                && key.bytes().all(|b| b.is_ascii_digit()),
-            "invalid partition"
-        );
-        let day = load_day(&entry.path(), &key).with_context(|| format!("load partition {key}"))?;
-        days.insert(key, day);
+            .map_err(|_| anyhow::anyhow!("invalid account id"))?;
+        ensure!(account.file_type()?.is_dir(), "invalid account directory");
+        let account_id = parse_id(&account_name)?;
+        for project in fs::read_dir(account.path())? {
+            let project = project?;
+            let project_name = project
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid project id"))?;
+            ensure!(project.file_type()?.is_dir(), "invalid project directory");
+            let tenant = TenantId {
+                account: account_id,
+                project: parse_id(&project_name)?,
+            };
+            load_tenant_days(root, tenant, &mut days)?;
+        }
     }
     Ok((lock, days))
 }

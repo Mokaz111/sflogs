@@ -9,12 +9,13 @@ mod memtable;
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use catalog::{Manifest, atomic_json, load, make_dir, sync_dir};
+use catalog::{Manifest, atomic_json, load, make_dir, partition_dir, sync_dir};
 use maintenance::{Maintenance, Retired};
 use memtable::Memtable;
 use roaring::RoaringTreemap;
 use sf_format::{NativePart, PartMeta, PartitionDir};
 pub use sf_index::streams::Streams;
+pub use sf_types::TenantId;
 use sf_types::{InputRecord, StreamId, StreamLabels, TimeRange};
 pub use sf_wal::Mode as WalMode;
 use sf_wal::Wal;
@@ -40,9 +41,11 @@ pub struct Overview {
     pub wal_lsn: u64,
     pub ingest_memory: u64,
     pub ingest_budget: u64,
+    pub tenants: u64,
 }
 
 pub type DayKey = String;
+pub type PartKey = (TenantId, DayKey);
 pub type PartId = String;
 pub type StreamMatcher = (String, String);
 const TARGET_BYTES: u64 = 16 << 20;
@@ -85,6 +88,7 @@ impl StreamCatalog for Streams {
 }
 
 pub struct PartitionSnapshot {
+    pub tenant: TenantId,
     pub day: DayKey,
     pub streams: Arc<Streams>,
     pub parts: Vec<Arc<NativePart>>,
@@ -92,9 +96,13 @@ pub struct PartitionSnapshot {
 pub type CatalogSnapshot = Vec<PartitionSnapshot>;
 
 pub trait Catalog: Send + Sync {
-    fn snapshot(&self, range: TimeRange) -> Result<Arc<CatalogSnapshot>>;
+    fn snapshot(&self, range: TimeRange) -> Result<Arc<CatalogSnapshot>> {
+        self.snapshot_tenant(TenantId::DEFAULT, range)
+    }
+    fn snapshot_tenant(&self, tenant: TenantId, range: TimeRange) -> Result<Arc<CatalogSnapshot>>;
     fn commit_part(
         &self,
+        tenant: TenantId,
         partition: DayKey,
         added: Vec<PartMeta>,
         removed: Vec<PartId>,
@@ -111,7 +119,7 @@ struct Day {
     durable_lsn: u64,
 }
 
-type Pending = BTreeMap<DayKey, Vec<(InputRecord, u64)>>;
+type Pending = BTreeMap<PartKey, Vec<(InputRecord, u64)>>;
 
 pub struct Storage {
     root: PathBuf,
@@ -125,7 +133,7 @@ pub struct Storage {
     // Only rotations serialize. Ingest can append to new buffers while the
     // frozen batch is encoding. Keep failed rotations here for a retry.
     frozen: Mutex<Pending>,
-    days: RwLock<BTreeMap<DayKey, Day>>,
+    days: RwLock<BTreeMap<PartKey, Day>>,
     flush_guard: Mutex<()>,
     publish_guard: Mutex<()>,
     maintenance: Maintenance,
@@ -176,21 +184,26 @@ impl Storage {
         // request through its own high water mark. Different days can be at
         // different boundaries after a crash. Never skip by the global max.
         let mut replay_bytes = 0;
-        let wal = Wal::open(&db.root.join("wal"), mode, floor, |lsn, mut rows| {
-            rows.retain(|r| {
-                lsn > watermarks
-                    .get(&day_key(r.record.timestamp))
-                    .copied()
-                    .unwrap_or(0)
-            });
-            replay_bytes += rows.iter().map(|r| r.raw_bytes).sum::<u64>();
-            db.enqueue(rows, lsn);
-            if replay_bytes >= TARGET_BYTES {
-                db.flush()?;
-                replay_bytes = 0;
-            }
-            Ok(())
-        })?;
+        let wal = Wal::open(
+            &db.root.join("wal"),
+            mode,
+            floor,
+            |lsn, tenant, mut rows| {
+                rows.retain(|r| {
+                    lsn > watermarks
+                        .get(&(tenant, day_key(r.record.timestamp)))
+                        .copied()
+                        .unwrap_or(0)
+                });
+                replay_bytes += rows.iter().map(|r| r.raw_bytes).sum::<u64>();
+                db.enqueue(tenant, rows, lsn);
+                if replay_bytes >= TARGET_BYTES {
+                    db.flush()?;
+                    replay_bytes = 0;
+                }
+                Ok(())
+            },
+        )?;
         db.applied.store(wal.last_lsn(), Ordering::Release);
         db.wal = Some(wal);
         db.flush()?;
@@ -199,6 +212,10 @@ impl Storage {
 
     /// Returns true when the worker should start an early freeze.
     pub fn insert(&self, rows: Vec<InputRecord>) -> Result<bool> {
+        self.insert_tenant(TenantId::DEFAULT, rows)
+    }
+
+    pub fn insert_tenant(&self, tenant: TenantId, rows: Vec<InputRecord>) -> Result<bool> {
         if rows.is_empty() {
             return Ok(false);
         }
@@ -213,19 +230,19 @@ impl Storage {
                 .wal
                 .as_ref()
                 .context("recovery incomplete")?
-                .append(&rows)?;
-            self.enqueue(rows, lsn)
+                .append(tenant, &rows)?;
+            self.enqueue(tenant, rows, lsn)
         };
         // Measure ingest memory only after releasing the append/rotate fence.
         // `rotate` takes `frozen` then `boundary`, so the reverse order deadlocks.
         Ok(shard_full || self.ingest_memory() * 5 >= self.ingest_budget() * 4)
     }
 
-    fn enqueue(&self, rows: Vec<InputRecord>, lsn: u64) -> bool {
+    fn enqueue(&self, tenant: TenantId, mut rows: Vec<InputRecord>, lsn: u64) -> bool {
         let index = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.shards.len();
         let mut shard = self.shards[index].lock().unwrap();
-        for row in rows {
-            shard.push(row, lsn);
+        for row in rows.drain(..) {
+            shard.push(row, lsn, tenant);
         }
         self.applied.fetch_max(lsn, Ordering::Release);
         shard.bytes >= TARGET_BYTES
@@ -246,6 +263,7 @@ impl Storage {
     pub fn overview(&self) -> Overview {
         let ingest_memory = self.ingest_memory();
         let days = self.days.read().unwrap();
+        let mut tenants = std::collections::BTreeSet::new();
         let mut overview = Overview {
             partitions: days.len() as u64,
             wal_lsn: self.wal_lsn(),
@@ -253,7 +271,8 @@ impl Storage {
             ingest_budget: self.ingest_budget(),
             ..Overview::default()
         };
-        for day in days.values() {
+        for ((tenant, _), day) in days.iter() {
+            tenants.insert(*tenant);
             overview.memory_parts += day.memory.len() as u64;
             for part in day.memory.iter().chain(&day.disk) {
                 overview.raw_bytes += part.meta.raw_bytes;
@@ -267,6 +286,7 @@ impl Storage {
             overview.disk_parts += day.disk.len() as u64;
             overview.streams += day.streams.len() as u64;
         }
+        overview.tenants = tenants.len() as u64;
         overview
     }
 
@@ -326,9 +346,9 @@ impl Storage {
             (tables, self.applied.load(Ordering::Acquire))
         };
         for table in tables {
-            for (row, lsn) in table.into_rows() {
+            for (tenant, row, lsn) in table.into_rows() {
                 pending
-                    .entry(day_key(row.record.timestamp))
+                    .entry((tenant, day_key(row.record.timestamp)))
                     .or_default()
                     .push((row, lsn));
             }
@@ -339,7 +359,7 @@ impl Storage {
             let mut next_id = {
                 let mut days = self.days.write().unwrap();
                 let day = days.entry(key.clone()).or_insert_with(|| Day {
-                    dir: Arc::new(PartitionDir::new(&self.root.join("partitions").join(&key))),
+                    dir: Arc::new(PartitionDir::new(&partition_dir(&self.root, key.0, &key.1))),
                     ..Day::default()
                 });
                 let streams = Arc::make_mut(&mut day.streams);
@@ -368,7 +388,7 @@ impl Storage {
                 let max_lsn = chunk.iter().map(|(_, lsn)| *lsn).max().unwrap();
                 let inputs = chunk.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
                 let part = NativePart::build_logged(format!("{next_id:016x}"), &inputs, max_lsn)
-                    .with_context(|| format!("freeze {count} rows for {key}"))?;
+                    .with_context(|| format!("freeze {count} rows for {}:{}", key.0, key.1))?;
                 parts.push(Arc::new(part));
                 rest = tail;
             }
@@ -401,7 +421,24 @@ impl Storage {
             .map(|(key, day)| (key.clone(), day.streams.clone(), day.memory.clone()))
             .collect();
         for (key, streams, parts) in work {
-            let dir = self.root.join("partitions").join(&key);
+            make_dir(&self.root.join("tenants"))?;
+            make_dir(&self.root.join("tenants").join(key.0.account.to_string()))?;
+            make_dir(
+                &self
+                    .root
+                    .join("tenants")
+                    .join(key.0.account.to_string())
+                    .join(key.0.project.to_string()),
+            )?;
+            make_dir(
+                &self
+                    .root
+                    .join("tenants")
+                    .join(key.0.account.to_string())
+                    .join(key.0.project.to_string())
+                    .join("partitions"),
+            )?;
+            let dir = partition_dir(&self.root, key.0, &key.1);
             make_dir(&dir)?;
             let index = dir.join("indexdb");
             make_dir(&index)?;
@@ -427,10 +464,10 @@ impl Storage {
             after_labels()?;
             let mut added = Vec::new();
             for part in parts {
-                let tmp = self
-                    .root
-                    .join("tmp")
-                    .join(format!("{key}-{}", part.meta.id));
+                let tmp = self.root.join("tmp").join(format!(
+                    "{}-{}-{}-{}",
+                    key.0.account, key.0.project, key.1, part.meta.id
+                ));
                 let target = data.join(&part.meta.id);
                 // A prior publish could have reached either rename and then
                 // failed fsync. Never unlink data a durable manifest may name.
@@ -448,7 +485,7 @@ impl Storage {
                 added.push(part.meta.clone());
             }
             sync_dir(&data)?;
-            self.commit_part(key, added, Vec::new())?;
+            self.commit_part(key.0, key.1.clone(), added, Vec::new())?;
             after_data()?;
         }
         if let Some(wal) = &self.wal
@@ -462,12 +499,14 @@ impl Storage {
 }
 
 impl Catalog for Storage {
-    fn snapshot(&self, range: TimeRange) -> Result<Arc<CatalogSnapshot>> {
+    fn snapshot_tenant(&self, tenant: TenantId, range: TimeRange) -> Result<Arc<CatalogSnapshot>> {
         self.freeze()?;
         ensure!(range.start <= range.end, "invalid time range");
         let days = self.days.read().unwrap();
         let mut result = Vec::new();
-        for (key, day) in days.range(day_key(range.start)..=day_key(range.end)) {
+        let start = (tenant, day_key(range.start));
+        let end = (tenant, day_key(range.end));
+        for ((_, key), day) in days.range(start..=end) {
             let parts = day
                 .disk
                 .iter()
@@ -476,6 +515,7 @@ impl Catalog for Storage {
                 .cloned()
                 .collect();
             result.push(PartitionSnapshot {
+                tenant,
                 day: key.clone(),
                 streams: day.streams.clone(),
                 parts,
@@ -486,14 +526,16 @@ impl Catalog for Storage {
 
     fn commit_part(
         &self,
+        tenant: TenantId,
         partition: DayKey,
         added: Vec<PartMeta>,
         removed: Vec<PartId>,
     ) -> Result<()> {
         let _guard = self.publish_guard.lock().unwrap();
+        let key = (tenant, partition.clone());
         let (mut disk, memory, dir) = {
             let days = self.days.read().unwrap();
-            let day = days.get(&partition).context("unknown day")?;
+            let day = days.get(&key).context("unknown day")?;
             (day.disk.clone(), day.memory.clone(), day.dir.clone())
         };
         for meta in &added {
@@ -520,10 +562,10 @@ impl Catalog for Storage {
         );
         disk.retain(|part| !removed.iter().any(|id| id == &part.meta.id));
         let manifest = Manifest::new(disk.iter().map(|p| p.meta.id.clone()).collect())?;
-        let data = self.root.join("partitions").join(&partition).join("datadb");
+        let data = partition_dir(&self.root, tenant, &partition).join("datadb");
         atomic_json(&data.join("parts.json"), &manifest)?;
         let mut days = self.days.write().unwrap();
-        let day = days.get_mut(&partition).unwrap();
+        let day = days.get_mut(&key).unwrap();
         day.memory
             .retain(|p| !added.iter().any(|meta| meta.id == p.meta.id));
         day.durable_lsn = disk
@@ -534,21 +576,18 @@ impl Catalog for Storage {
         day.disk = disk;
         drop(days);
         self.retired_parts.lock().unwrap().extend(removed_parts);
-        self.gc_parts(&partition)?;
+        self.gc_parts(&key)?;
         Ok(())
     }
 }
 
 impl Storage {
-    pub(crate) fn gc_parts(&self, partition: &str) -> Result<()> {
+    pub(crate) fn gc_parts(&self, key: &PartKey) -> Result<()> {
         let mut retired = self.retired_parts.lock().unwrap();
         let mut keep = Vec::new();
         for part in retired.drain(..) {
             if Arc::strong_count(&part) == 1 {
-                let path = self
-                    .root
-                    .join("partitions")
-                    .join(partition)
+                let path = partition_dir(&self.root, key.0, &key.1)
                     .join("datadb")
                     .join(&part.meta.id);
                 if path.exists() {

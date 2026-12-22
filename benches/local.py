@@ -52,7 +52,7 @@ def measure(case, root):
         actual = records(request(port, "/select/logsql/query?query=*"), False)
         if expected != actual or sum(actual.values()) != 65536:
             raise RuntimeError(case, (expected-actual).most_common(1), (actual-expected).most_common(1))
-    partitions = Path(root) / "partitions"
+    partitions = Path(root) / "tenants" / "0" / "0" / "partitions"
     metas = [json.loads(p.read_bytes()) for p in partitions.glob("*/datadb/*/metadata.json")]
     raw = sum(meta["raw_bytes"] for meta in metas)
     binary = sum(meta["compressed_bytes"] for meta in metas)

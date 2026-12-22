@@ -12,6 +12,7 @@ use axum::{
 use serde::Deserialize;
 use sf_ingest::{parse_json_lines, parse_loki, parse_otlp, parse_timestamp};
 use sf_query::{Query as Plan, render_fields, render_row};
+use sf_types::TenantId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -40,6 +41,25 @@ pub fn now() -> i64 {
         .as_nanos() as i64
 }
 
+fn parse_id(headers: &HeaderMap, name: &str) -> Result<u32, Failure> {
+    let Some(value) = headers.get(name) else {
+        return Ok(0);
+    };
+    let text = value.to_str().map_err(bad)?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad(format!("invalid {name}")));
+    }
+    text.parse::<u32>()
+        .map_err(|_| bad(format!("invalid {name}")))
+}
+
+pub fn parse_tenant(headers: &HeaderMap) -> Result<TenantId, Failure> {
+    Ok(TenantId {
+        account: parse_id(headers, "AccountID")?,
+        project: parse_id(headers, "ProjectID")?,
+    })
+}
+
 pub fn fields(s: &str) -> Vec<String> {
     s.split(',')
         .map(str::trim)
@@ -60,6 +80,7 @@ pub async fn insert(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
+    let tenant = parse_tenant(&headers)?;
     let received = now();
     let stream_fields = params
         .stream_fields
@@ -71,15 +92,20 @@ pub async fn insert(
             .map_err(bad)?)
         .map(fields)
         .unwrap_or_else(|| app.stream_fields.clone());
-    ingest_rows(app, move || {
+    ingest_rows(app, tenant, move || {
         parse_json_lines(&body, &stream_fields, received)
     })
     .await
 }
 
-pub async fn insert_loki(State(app): State<App>, body: Bytes) -> Result<StatusCode, Failure> {
+pub async fn insert_loki(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, Failure> {
+    let tenant = parse_tenant(&headers)?;
     let received = now();
-    ingest_rows(app, move || parse_loki(&body, received)).await
+    ingest_rows(app, tenant, move || parse_loki(&body, received)).await
 }
 
 pub async fn insert_otlp(
@@ -88,6 +114,7 @@ pub async fn insert_otlp(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
+    let tenant = parse_tenant(&headers)?;
     let received = now();
     let stream_fields = params
         .stream_fields
@@ -99,11 +126,15 @@ pub async fn insert_otlp(
             .map_err(bad)?)
         .map(fields)
         .unwrap_or_else(|| app.stream_fields.clone());
-    ingest_rows(app, move || parse_otlp(&body, &stream_fields, received)).await
+    ingest_rows(app, tenant, move || {
+        parse_otlp(&body, &stream_fields, received)
+    })
+    .await
 }
 
 async fn ingest_rows(
     app: App,
+    tenant: TenantId,
     parse: impl FnOnce() -> anyhow::Result<Vec<sf_types::InputRecord>> + Send + 'static,
 ) -> Result<StatusCode, Failure> {
     app.ingest
@@ -112,7 +143,7 @@ async fn ingest_rows(
             let count = rows.len() as u64;
             let bytes: u64 = rows.iter().map(|row| row.raw_bytes).sum();
             let live_rows = rows.clone();
-            if app.storage.insert(rows).map_err(|error| {
+            if app.storage.insert_tenant(tenant, rows).map_err(|error| {
                 app.metrics
                     .ingest_rejected
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -120,7 +151,7 @@ async fn ingest_rows(
             })? {
                 app.storage.freeze().map_err(internal)?;
             }
-            app.live.lock().unwrap().push_records(&live_rows);
+            app.live.lock().unwrap().push_records(tenant, &live_rows);
             app.metrics
                 .ingest_rows
                 .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
@@ -163,9 +194,16 @@ pub struct Params {
     pub format: Option<String>,
 }
 
-fn stream(app: &App, plan: Plan, tx: &mpsc::Sender<Output>, stats: &mut QueryStats) -> Result<()> {
+fn stream(
+    app: &App,
+    tenant: TenantId,
+    plan: Plan,
+    tx: &mpsc::Sender<Output>,
+    stats: &mut QueryStats,
+) -> Result<()> {
     let started = Instant::now();
     let ctx = QueryContext {
+        tenant,
         deadline: Instant::now() + Duration::from_secs(30),
         cancelled: &|| tx.is_closed(),
     };
@@ -227,8 +265,10 @@ fn stream(app: &App, plan: Plan, tx: &mpsc::Sender<Output>, stats: &mut QuerySta
 pub async fn query(
     State(app): State<App>,
     Query(url): Query<Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = parse_tenant(&headers)?;
     let form: Params = serde_urlencoded::from_bytes(&body).map_err(bad)?;
     let mut plan =
         Plan::parse(form.query.or(url.query).as_deref().unwrap_or("*"), now()).map_err(bad)?;
@@ -255,7 +295,7 @@ pub async fn query(
             rows: 0,
             elapsed_ms: 0,
         };
-        if let Err(error) = stream(&app, plan, &tx, &mut stats) {
+        if let Err(error) = stream(&app, tenant, plan, &tx, &mut stats) {
             let _ = tx.blocking_send(Err(std::io::Error::other(error)));
         }
         stats_app.remember(stats.clone());
@@ -292,8 +332,10 @@ pub async fn query(
 pub async fn hits(
     State(app): State<App>,
     Query(url): Query<Params>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
+    let tenant = parse_tenant(&headers)?;
     let form: Params = serde_urlencoded::from_bytes(&body).map_err(bad)?;
     let mut plan =
         Plan::parse(form.query.or(url.query).as_deref().unwrap_or("*"), now()).map_err(bad)?;
@@ -310,6 +352,7 @@ pub async fn hits(
     let pool = app.query.clone();
     pool.submit(move || {
         let ctx = QueryContext {
+            tenant,
             deadline: Instant::now() + Duration::from_secs(30),
             cancelled: &|| false,
         };

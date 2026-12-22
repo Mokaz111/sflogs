@@ -41,6 +41,7 @@ fn independent_partition_with_unknown_tlv_two_pages_and_two_shards() -> Result<(
     materialize(dir.path())?;
     let db = Storage::open(dir.path(), 1)?;
     let days = db.snapshot(TimeRange::ALL)?;
+    assert!(dir.path().join("tenants/0/0/partitions/19700101").is_dir());
     let part = &days[0].parts[0];
     part.verify()?;
     let blocks = part.prune_blocks(&PushdownPredicate::default())?;
