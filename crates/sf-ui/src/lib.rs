@@ -10,6 +10,8 @@ const INDEX: &str = include_str!("../assets/index.html");
 
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
+        .route("/select", get(index))
+        .route("/select/", get(index))
         .route("/ui", get(index))
         .route("/ui/", get(index))
         .route("/select/ui", get(index))
