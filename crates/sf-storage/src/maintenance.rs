@@ -178,17 +178,18 @@ fn part_rows(part: &NativePart) -> Result<Vec<InputRecord>> {
     let mut rows = Vec::new();
     for loc in part.prune_blocks(&PushdownPredicate::default())? {
         let batch = part.scan_block(&loc, &[])?;
-        let labels = part
-            .meta
-            .streams
-            .get(&loc.stream_id)
-            .cloned()
-            .context("missing stream labels")?;
         for i in 0..batch.num_rows {
+            // A block may pack several small streams; each row keeps its own.
+            let stream_id = batch.stream_ids[i];
+            let labels = part
+                .meta
+                .streams
+                .get(&stream_id)
+                .context("missing stream labels")?;
             rows.push(InputRecord {
                 record: LogRecord {
                     timestamp: batch.timestamps[i],
-                    stream_id: loc.stream_id,
+                    stream_id,
                     message: message(&batch, i),
                     fields: fields(&batch, i),
                 },

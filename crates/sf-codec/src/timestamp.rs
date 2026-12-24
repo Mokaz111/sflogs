@@ -1,4 +1,4 @@
-use crate::{check_rows, fixed, pack, unpack, unzigzag, zigzag};
+use crate::{check_rows, fixed, pack, read_varint, unpack, unzigzag, write_varint, zigzag};
 use sf_types::{Error, Result, Timestamp};
 
 /// A single constant-delta run, or first delta followed by packed second
@@ -31,6 +31,22 @@ pub fn encode_timestamps(values: &[Timestamp]) -> Result<Vec<u8>> {
     Ok(dst)
 }
 
+/// Rows sorted by (stream, time) restart time whenever the stream changes.
+/// Mode 2 stores each row's signed distance to the previous row as a ZigZag
+/// varint, so it needs no ordering beyond that.
+pub fn encode_restarting_timestamps(values: &[Timestamp]) -> Result<Vec<u8>> {
+    check_rows(values.len())?;
+    let mut dst = Vec::new();
+    dst.extend((values.len() as u32).to_le_bytes());
+    dst.extend(values[0].to_le_bytes());
+    dst.extend(0_u64.to_le_bytes()); // no shared first delta
+    dst.push(2);
+    for pair in values.windows(2) {
+        write_varint(zigzag(pair[1].wrapping_sub(pair[0])), &mut dst);
+    }
+    Ok(dst)
+}
+
 pub fn decode_timestamps(mut src: &[u8]) -> Result<Vec<Timestamp>> {
     let rows = u32::from_le_bytes(fixed(&mut src)?) as usize;
     check_rows(rows)?;
@@ -39,6 +55,19 @@ pub fn decode_timestamps(mut src: &[u8]) -> Result<Vec<Timestamp>> {
     let differences = match fixed(&mut src)? {
         [0] if rows > 1 || delta == 0 => Vec::new(),
         [1] if rows >= 3 => unpack(&mut src, rows - 2)?,
+        [2] if rows >= 2 && delta == 0 => {
+            let mut dst = Vec::with_capacity(rows);
+            dst.push(time);
+            for _ in 1..rows {
+                let step = unzigzag(read_varint(&mut src)?) as i64;
+                time = time.wrapping_add(step);
+                dst.push(time);
+            }
+            if !src.is_empty() {
+                return Err(Error::Invalid("trailing timestamps"));
+            }
+            return Ok(dst);
+        }
         _ => return Err(Error::Invalid("timestamp encoding")),
     };
     if !src.is_empty() {
@@ -84,4 +113,26 @@ fn ordered_runs_and_jitter() {
     let mut buf = encode_timestamps(&[0, 1]).unwrap();
     buf[4..12].copy_from_slice(&i64::MAX.to_le_bytes());
     assert!(decode_timestamps(&buf).is_err());
+}
+
+#[test]
+fn time_restarts_at_stream_boundaries() {
+    for values in [
+        vec![5, 5],
+        vec![20, 20, 15, 11, 11, 5, i64::MAX, i64::MIN, 0],
+        (0..1000).flat_map(|i| [i, 1000 - i]).collect(),
+    ] {
+        let buf = encode_restarting_timestamps(&values).unwrap();
+        assert_eq!(decode_timestamps(&buf).unwrap(), values);
+        // Every byte count of varints must add up to the frame; no trailing
+        // bytes are tolerated.
+        let mut short = buf.clone();
+        short.pop();
+        assert!(decode_timestamps(&short).is_err());
+        let mut long = buf.clone();
+        long.push(0);
+        assert!(decode_timestamps(&long).is_err());
+    }
+    assert!(encode_restarting_timestamps(&[i64::MAX, i64::MIN]).is_ok());
+    assert!(encode_restarting_timestamps(&[]).is_err());
 }

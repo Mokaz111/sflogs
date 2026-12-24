@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
-use sf_codec::{MAX_BYTES, MAX_ROWS, encode_timestamps, write_varint};
+use sf_codec::{
+    MAX_BYTES, MAX_ROWS, encode_restarting_timestamps, encode_timestamps, write_varint,
+};
 use sf_types::{InputRecord, ScalarValue};
 
 use crate::column::ColumnWriter;
-use crate::index::{BlockLocator, PAGE_BLOCKS, Page};
-use crate::io::{Files, INDEX, META_INDEX, NAMES, SHARDS, Storage, TIME};
+use crate::index::{BlockLocator, PAGE_BLOCKS, Page, encode_runs};
+use crate::io::{Files, INDEX, META_INDEX, NAMES, SHARDS, Span, Storage, TIME};
 use crate::{PartMeta, day};
 
 const TARGET: u64 = 2 << 20;
@@ -14,12 +16,16 @@ const TARGET: u64 = 2 << 20;
 // too: a different key per row would otherwise make a tiny input quadratic.
 const MAX_CELLS: usize = 2 << 20;
 const MAX_MULTIROW_COLUMNS: usize = 32_768;
+/// Every block pays for timestamp, header, index and Bloom frames regardless
+/// of its row count. A block below this size therefore keeps absorbing the
+/// streams that follow it instead of paying that again for a few rows.
+const MERGE_BYTES: u64 = 64 << 10;
 
 pub fn encode(id: String, rows: &[InputRecord], max_wal_lsn: u64) -> Result<(PartMeta, Storage)> {
     let first = rows.first().context("empty part")?;
     let mut meta = PartMeta {
         id,
-        format_version: 1,
+        format_version: 2,
         rows: rows.len() as u64,
         blocks: 0,
         raw_bytes: 0,
@@ -132,7 +138,11 @@ fn block_len(rows: &[InputRecord]) -> usize {
     let mut total = 0_u64;
     let mut count = 0;
     for row in rows.iter().take(MAX_ROWS) {
-        if row.record.stream_id != rows[0].record.stream_id {
+        // Rows are sorted by stream, so this is the end of a stream. A block
+        // that is still small keeps going; a larger one ends here, which keeps
+        // large streams in blocks of their own.
+        let last_of_stream = count > 0 && row.record.stream_id != rows[count - 1].record.stream_id;
+        if last_of_stream && total >= MERGE_BYTES {
             break;
         }
         // InputRecord normally carries normalized line length. Also account for
@@ -168,7 +178,26 @@ fn write_block(
     shards: u8,
 ) -> Result<BlockLocator> {
     let times: Vec<_> = block.iter().map(|row| row.record.timestamp).collect();
-    let timestamps = files.append(TIME, &encode_timestamps(&times)?)?.0;
+    let mut runs: Vec<(u64, u32)> = Vec::new();
+    for row in block {
+        match runs.last_mut() {
+            Some((stream, len)) if *stream == row.record.stream_id => *len += 1,
+            _ => runs.push((row.record.stream_id, 1)),
+        }
+    }
+    // Time restarts wherever the stream changes, so rows of one block are not
+    // ordered by time as a whole.
+    let payload = if runs.len() > 1 {
+        encode_restarting_timestamps(&times)?
+    } else {
+        encode_timestamps(&times)?
+    };
+    let timestamps = files.append(TIME, &payload)?.0;
+    let streams = if runs.len() > 1 {
+        files.append(TIME, &encode_runs(&runs))?.0
+    } else {
+        Span::default()
+    };
     let mut columns = ColumnWriter::new(files);
     let mut values = Vec::with_capacity(block.len());
     let mut sparse = BTreeMap::<u32, Vec<(usize, &ScalarValue)>>::new();
@@ -195,12 +224,14 @@ fn write_block(
     let (headers, offsets) = columns.finish()?;
     Ok(BlockLocator {
         stream_id: block[0].record.stream_id,
+        last_stream: block[block.len() - 1].record.stream_id,
         rows: block.len() as u32,
-        min_ts: times[0],
-        max_ts: times[times.len() - 1],
+        min_ts: *times.iter().min().unwrap(),
+        max_ts: *times.iter().max().unwrap(),
         timestamps,
         headers,
         offsets,
+        streams,
     })
 }
 

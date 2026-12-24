@@ -209,7 +209,7 @@ fn pipes_project_filter_and_aggregate() {
     });
     query.filter(&mut data).unwrap();
     let labels = StreamLabels::new();
-    let rows = apply_pipes(batch_rows(&data, &labels), &query.pipes).unwrap();
+    let rows = apply_pipes(batch_rows(&data, |_, _| &labels), &query.pipes).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].fields["n"], ScalarValue::Int64(2));
     assert!(Query::parse(r#"{app=~"cart|pay"} err* OR -debug"#, 0).is_ok());
@@ -226,4 +226,38 @@ fn pipes_project_filter_and_aggregate() {
             .bloom_tokens()
             .is_empty()
     );
+}
+
+#[test]
+fn stream_terms_follow_each_row_of_a_mixed_batch() {
+    use sf_query::batch_rows;
+    use std::collections::BTreeMap;
+    // Rows of two streams in one batch, as a V2 block may pack them.
+    let mut data = batch(&[1, 2, 3], text(&["error", "error", "ok"]));
+    data.stream_ids = vec![1, 2, 2];
+    let mut labels = BTreeMap::new();
+    labels.insert(1_u64, StreamLabels::from([("app".into(), "cart".into())]));
+    labels.insert(2, StreamLabels::from([("app".into(), "pay".into())]));
+    let labels_of = |batch: &ColumnBatch, row: usize| &labels[&batch.stream_ids[row]];
+    for (query, expected) in [
+        (r#"{app="cart"} error"#, vec![(1, "cart")]),
+        (r#"{app="cart"} ok"#, vec![]),
+        (r#"{app=~"pay|tip"}"#, vec![(2, "pay"), (3, "pay")]),
+        ("error", vec![(1, "cart"), (2, "pay")]),
+    ] {
+        let mut data = data.clone();
+        Query::parse(query, 0)
+            .unwrap()
+            .filter_with(&mut data, |batch, row| Ok(labels_of(batch, row)))
+            .unwrap();
+        let rows: Vec<_> = batch_rows(&data, labels_of)
+            .into_iter()
+            .map(|row| (row.time, row.labels["app"].clone()))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(t, a)| (t, a.to_owned()))
+            .collect();
+        assert_eq!(rows, expected, "{query}");
+    }
 }

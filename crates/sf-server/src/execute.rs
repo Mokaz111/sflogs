@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, ensure};
-use sf_format::{PartScanner, PushdownPredicate};
+use sf_format::{BlockLocator, NativePart, PartScanner, PushdownPredicate};
 use sf_query::{Query, apply_pipes, batch_rows};
 use sf_storage::{Catalog, Storage, StreamCatalog};
-use sf_types::{ColumnBatch, StreamLabels, TenantId};
+use sf_types::{ColumnBatch, StreamId, StreamLabels, TenantId};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub struct QueryContext<'a> {
@@ -11,7 +12,11 @@ pub struct QueryContext<'a> {
     pub cancelled: &'a dyn Fn() -> bool,
 }
 
-pub type BatchStream<'a> = Box<dyn Iterator<Item = Result<(ColumnBatch, StreamLabels)>> + 'a>;
+/// Labels of every stream in a batch, keyed by `ColumnBatch::stream_ids`.
+/// A block may pack several small streams, so rows of one batch can differ.
+pub type BatchLabels = BTreeMap<StreamId, StreamLabels>;
+
+pub type BatchStream<'a> = Box<dyn Iterator<Item = Result<(ColumnBatch, BatchLabels)>> + 'a>;
 
 pub trait QueryNodeExecutor: Send + Sync {
     fn execute_plan<'a>(
@@ -19,6 +24,60 @@ pub trait QueryNodeExecutor: Send + Sync {
         plan: &'a Query,
         ctx: &'a QueryContext<'a>,
     ) -> Result<BatchStream<'a>>;
+}
+
+/// Read one candidate block, or `None` when no row can match. A block that
+/// holds a single stream is dropped before reading values if the stream filter
+/// rejects it. A block packing several streams is read once and filtered row
+/// by row, with the labels of each row's own stream.
+fn scan(
+    ctx: &QueryContext<'_>,
+    streams: &dyn StreamCatalog,
+    part: &NativePart,
+    plan: &Query,
+    loc: &BlockLocator,
+    projection: &[String],
+) -> Result<Option<(ColumnBatch, BatchLabels)>> {
+    ensure!(
+        !(ctx.cancelled)() && Instant::now() < ctx.deadline,
+        "query cancelled or timed out"
+    );
+    let single = loc.stream_id == loc.last_stream;
+    let mut labels = BatchLabels::new();
+    if single {
+        let stream = streams
+            .get_stream_labels(loc.stream_id)?
+            .context("unknown stream")?;
+        if !plan.matches_stream(&stream) {
+            return Ok(None);
+        }
+        labels.insert(loc.stream_id, stream);
+    }
+    // Read filter and pipe inputs, then recheck rows. Bloom and
+    // dictionaries are only negative or candidate hints.
+    let mut batch = part.scan_block(loc, projection)?;
+    if !batch.columns.iter().any(|column| column.name == "_msg") {
+        let message = part.scan_block(loc, &["_msg".into()])?;
+        batch.columns.extend(message.columns);
+    }
+    if single {
+        plan.filter_with_labels(&mut batch, &labels[&loc.stream_id])?;
+    } else {
+        let mut seen = None;
+        for &id in &batch.stream_ids {
+            if seen != Some(id) {
+                seen = Some(id);
+                labels.insert(
+                    id,
+                    streams.get_stream_labels(id)?.context("unknown stream")?,
+                );
+            }
+        }
+        plan.filter_with(&mut batch, |batch, row| {
+            labels.get(&batch.stream_ids[row]).context("unknown stream")
+        })?;
+    }
+    Ok(Some((batch, labels)))
 }
 
 impl QueryNodeExecutor for Storage {
@@ -70,29 +129,17 @@ impl QueryNodeExecutor for Storage {
                 }
             }
         }
-        Ok(Box::new(work.into_iter().map(
+        Ok(Box::new(work.into_iter().filter_map(
             move |(streams, part, loc, projection)| {
-                ensure!(
-                    !(ctx.cancelled)() && Instant::now() < ctx.deadline,
-                    "query cancelled or timed out"
-                );
-                let labels = streams
-                    .get_stream_labels(loc.stream_id)?
-                    .context("unknown stream")?;
-                if !plan.matches_stream(&labels) {
-                    let mut empty = part.scan_block(&loc, &["_msg".into()])?;
-                    empty.selection = Some(Vec::new());
-                    return Ok((empty, labels));
-                }
-                // Read filter and pipe inputs, then recheck rows. Bloom and
-                // dictionaries are only negative or candidate hints.
-                let mut batch = part.scan_block(&loc, &projection)?;
-                if !batch.columns.iter().any(|column| column.name == "_msg") {
-                    let message = part.scan_block(&loc, &["_msg".into()])?;
-                    batch.columns.extend(message.columns);
-                }
-                plan.filter_with_labels(&mut batch, &labels)?;
-                Ok((batch, labels))
+                scan(
+                    ctx,
+                    streams.as_ref(),
+                    part.as_ref(),
+                    plan,
+                    &loc,
+                    &projection,
+                )
+                .transpose()
             },
         )))
     }
@@ -102,7 +149,9 @@ pub fn collect_rows(stream: BatchStream<'_>) -> Result<Vec<sf_query::Row>> {
     let mut rows = Vec::new();
     for item in stream {
         let (batch, labels) = item?;
-        rows.extend(batch_rows(&batch, &labels));
+        rows.extend(batch_rows(&batch, |batch, row| {
+            &labels[&batch.stream_ids[row]]
+        }));
         ensure!(rows.len() <= 1_000_000, "query memory budget exceeded");
     }
     Ok(rows)

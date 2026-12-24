@@ -1,4 +1,5 @@
-//! Immutable Native V1 parts. Memory and disk use the same framed byte streams.
+//! Immutable Native parts. Memory and disk use the same framed byte streams.
+//! V2 lets small streams share a block; V1 parts stay readable.
 #![forbid(unsafe_code)]
 
 mod build;
@@ -57,15 +58,20 @@ impl PartMeta {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.format_version == 1, "unsupported Native Part version");
+        ensure!(
+            matches!(self.format_version, 1 | 2),
+            "unsupported Native Part version"
+        );
         ensure!(
             !self.id.is_empty() && !self.streams.is_empty(),
             "empty part"
         );
+        // V1 gives every block a single stream, so there are at least as many
+        // blocks as streams. V2 may pack small streams together.
         ensure!(
             self.rows >= self.blocks
-                && self.blocks >= self.streams.len() as u64
-                && self.rows.div_ceil(sf_codec::MAX_ROWS as u64) <= self.blocks,
+                && self.rows.div_ceil(sf_codec::MAX_ROWS as u64) <= self.blocks
+                && (self.format_version == 2 || self.blocks >= self.streams.len() as u64),
             "invalid part counts"
         );
         ensure!(

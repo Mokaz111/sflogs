@@ -325,8 +325,8 @@ Rust 无 GC 不等于不会 OOM，因此所有内存大户受全局 `MemoryBudge
 |---|---|
 | `metadata.json` | 人类可读的 Part 总览：格式版本、Part ID、行数、Block 数、原始字节数、压缩后字节数、`min_ts`/`max_ts`、`max_wal_lsn`、CRC 汇总。**时间不重叠直接跳过整个 Part** |
 | `metaindex.bin` | 二级稀疏索引：记录 `index.bin` 每个压缩块（约 64 KiB）覆盖的 `(min_stream_id, max_stream_id, min_ts, max_ts, offset, size)` |
-| `index.bin` | 保存所有 Block Header：`(stream_id, rows_count, min_ts, max_ts, ts_offset, ts_size, col_hdr_offset, col_hdr_size, col_hdr_idx_offset, col_hdr_idx_size)`，按 `(stream_id, min_ts)` 有序排列 |
-| `timestamps.bin` | 存放每个 Block 独立编码压缩后的 `_time` 列数据 |
+| `index.bin` | 保存所有 Block Header：`(stream_id, rows_count, min_ts, max_ts, ts_offset, ts_size, col_hdr_offset, col_hdr_size, col_hdr_idx_offset, col_hdr_idx_size)`，按 `(stream_id, min_ts)` 有序排列；V2 另含末行 Stream ID 和逐行 Stream 游程帧的范围 |
+| `timestamps.bin` | 存放每个 Block 独立编码压缩后的 `_time` 列数据；V2 合并块的 Stream 游程帧也在这里 |
 | `column_names.bin` | 本 Part 内全部字段名到短整型 `ColumnId(u32)` 的字典映射（zstd 压缩） |
 | `column_idxs.bin` | 记录每个 `ColumnId` 映射到的物理分片编号 `shard_idx ∈ [0, num_shards)` |
 | `columns_header_index.bin` | 每个 Block 内 `(ColumnId → ColumnHeader 偏移)` 的紧凑索引，支持 O(log N) 直接跳读目标列，无需反序列化无关列头 |
@@ -350,7 +350,7 @@ Rust 无 GC 不等于不会 OOM，因此所有内存大户受全局 `MemoryBudge
 
 ### 5.3 Block 组织规则
 
-- 每个 Block **严格只属于单个 `StreamId`**；
+- Block 内所有行按 `(StreamId, _time)` 升序。大 Stream 独占 Block；不足 64 KiB 的连续小 Stream 可合并进同一个 Block（Native Part V2），每行仍记录自己的 `StreamId`；
 - Block 内部所有行严格按 **`_time` 升序排列**；
 - 目标未压缩大小：**约 2 MiB**（Small Part 写入阶段）至 **4 MiB**（Big Part 合并阶段），且单 Block 行数上限 `max_rows_per_block = 65,536`（保证 `u16` 行内偏移与高缓存局部性）；
 - 同一 Stream 超过上限时切分为多个连续 Block，保证任意查询只需解码极少量数据。
