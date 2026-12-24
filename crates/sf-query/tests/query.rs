@@ -1,7 +1,8 @@
 use serde_json::json;
 use sf_query::{Query, render_row};
 use sf_types::{
-    ColumnBatch, ColumnData, NamedColumn, ScalarValue, StreamLabels, StringArena, TimeRange,
+    Cmp, ColumnBatch, ColumnData, ColumnPrune, NamedColumn, ScalarValue, StreamLabels, StringArena,
+    TimeRange,
 };
 
 fn batch(timestamps: &[i64], messages: ColumnData) -> ColumnBatch {
@@ -226,4 +227,49 @@ fn pipes_project_filter_and_aggregate() {
             .bloom_tokens()
             .is_empty()
     );
+}
+
+#[test]
+fn prune_hints_only_use_positive_conjuncts() {
+    let query = Query::parse(r#"error host:="api" code:>=500"#, 0).unwrap();
+    assert_eq!(
+        query.prune_hints(),
+        vec![
+            ColumnPrune::Tokens {
+                column: "_msg".into(),
+                tokens: vec!["error".into()],
+            },
+            ColumnPrune::Tokens {
+                column: "host".into(),
+                tokens: vec!["api".into()],
+            },
+            ColumnPrune::Numeric {
+                column: "code".into(),
+                cmp: Cmp::Ge,
+                bound: 500.0,
+            },
+        ]
+    );
+    let multi = Query::parse(r#"host:="a-b""#, 0).unwrap();
+    assert_eq!(
+        multi.prune_hints(),
+        vec![ColumnPrune::Tokens {
+            column: "host".into(),
+            tokens: vec!["a".into(), "b".into()],
+        }]
+    );
+    for input in [
+        r#"host:="api" OR host:="web""#,
+        r#"host:="api" -debug"#,
+        r#"host:="null""#,
+        r#"* | filter host:="api""#,
+    ] {
+        assert!(
+            Query::parse(input, 0).unwrap().prune_hints().is_empty(),
+            "unexpected hint for {input:?}"
+        );
+    }
+    assert!(Query::parse(r#"{app=~"["}"#, 0).is_err());
+    assert!(Query::parse(r#"host:~"[""#, 0).is_err());
+    assert!(Query::parse(r#"_time:>100"#, 0).is_err());
 }

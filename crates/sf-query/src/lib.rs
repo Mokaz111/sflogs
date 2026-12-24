@@ -5,14 +5,16 @@
 mod parse;
 mod pipe;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde::ser::{SerializeMap, Serializer};
 use sf_types::{
-    ColumnBatch, ColumnData, NamedColumn, ScalarValue, StreamLabels, TimeRange, canonical_stream,
+    ColumnBatch, ColumnData, ColumnPrune, NamedColumn, ScalarValue, StreamLabels, TimeRange,
+    canonical_stream,
 };
 
 pub use pipe::{Pipe, Row, apply_pipes, batch_rows};
+pub use sf_types::Cmp;
 
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -23,6 +25,24 @@ pub struct Query {
     pub pipes: Vec<Pipe>,
     filter: Expr,
     bloom: Vec<String>,
+    prunes: Vec<ColumnPrune>,
+}
+
+#[derive(Debug, Clone)]
+struct Pattern {
+    source: String,
+    regex: Regex,
+}
+
+impl Pattern {
+    fn new(source: String) -> Result<Self> {
+        let regex = Regex::new(&source).with_context(|| format!("invalid regex: {source}"))?;
+        Ok(Self { source, regex })
+    }
+
+    fn is_match(&self, value: &str) -> bool {
+        self.regex.is_match(value)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -33,24 +53,15 @@ enum Expr {
     Not(Box<Expr>),
     Time(TimeRange),
     StreamEq(String, String),
-    StreamRe(String, String),
+    StreamRe(String, Pattern),
     Token(String),
     Prefix(String),
     Phrase(String),
     FieldEq(String, String),
     FieldHas(String, String),
     FieldCmp(String, Cmp, f64),
-    FieldRe(String, String),
+    FieldRe(String, Pattern),
     FieldAny(String),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Cmp {
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
 }
 
 impl Query {
@@ -58,6 +69,19 @@ impl Query {
     /// Prefix, negation and OR are excluded; the exact `_msg` check still runs.
     pub fn bloom_tokens(&self) -> Vec<&str> {
         self.bloom.iter().map(String::as_str).collect()
+    }
+
+    /// Conservative block-level hints: `_msg` tokens plus positive field constraints.
+    pub fn prune_hints(&self) -> Vec<ColumnPrune> {
+        let mut hints = Vec::new();
+        if !self.bloom.is_empty() {
+            hints.push(ColumnPrune::Tokens {
+                column: "_msg".into(),
+                tokens: self.bloom.clone(),
+            });
+        }
+        hints.extend(self.prunes.iter().cloned());
+        hints
     }
 
     pub fn needs_full_scan(&self) -> bool {
@@ -152,7 +176,7 @@ impl Expr {
             Self::StreamEq(name, value) => labels.get(name) == Some(value),
             Self::StreamRe(name, pattern) => labels
                 .get(name)
-                .is_some_and(|value| Regex::new(pattern).is_ok_and(|re| re.is_match(value))),
+                .is_some_and(|value| pattern.is_match(value)),
             Self::FieldEq(_, _)
             | Self::FieldHas(_, _)
             | Self::FieldCmp(_, _, _)
@@ -197,7 +221,7 @@ impl Expr {
                 labels.is_empty()
                     || labels
                         .get(name)
-                        .is_some_and(|value| Regex::new(pattern).is_ok_and(|re| re.is_match(value)))
+                        .is_some_and(|value| pattern.is_match(value))
             }
             Self::Token(token) => message(batch, row).is_some_and(|text| {
                 text.split(|c: char| !c.is_alphanumeric())
@@ -221,8 +245,9 @@ impl Expr {
                     Cmp::Ge => value >= *bound,
                 })
             }
-            Self::FieldRe(name, pattern) => field_text(batch, row, name)
-                .is_some_and(|text| Regex::new(pattern).is_ok_and(|re| re.is_match(&text))),
+            Self::FieldRe(name, pattern) => {
+                field_text(batch, row, name).is_some_and(|text| pattern.is_match(&text))
+            }
             Self::FieldAny(name) => field_text(batch, row, name).is_some(),
         })
     }

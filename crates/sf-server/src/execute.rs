@@ -34,6 +34,7 @@ impl QueryNodeExecutor for Storage {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let projection = plan.scan_columns();
+        let hints = plan.prune_hints();
         let mut work = Vec::new();
         for day in snapshot.iter() {
             let streams = if matchers.is_empty() && plan.stream_regex.is_empty() {
@@ -61,9 +62,8 @@ impl QueryNodeExecutor for Storage {
                     !(ctx.cancelled)() && Instant::now() < ctx.deadline,
                     "query cancelled or timed out"
                 );
-                let tokens = plan.bloom_tokens();
                 for block in part.prune_blocks(&predicate)? {
-                    if !tokens.is_empty() && !part.may_contain_tokens(&block, &tokens)? {
+                    if !hints.is_empty() && !part.block_may_match(&block, &hints)? {
                         continue;
                     }
                     work.push((day.streams.clone(), part.clone(), block, projection.clone()));
