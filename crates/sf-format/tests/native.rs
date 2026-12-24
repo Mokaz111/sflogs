@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use bytes::Bytes;
 use sf_format::{NativePart, PartScanner, PushdownPredicate, RangeReader};
-use sf_types::{ColumnBatch, InputRecord, LogRecord, ScalarValue::*, TimeRange};
+use sf_types::{Cmp, ColumnBatch, ColumnPrune, InputRecord, LogRecord, ScalarValue::*, TimeRange};
 use tempfile::tempdir;
 
 fn row(stream_id: u64, timestamp: i64, message: &str) -> InputRecord {
@@ -147,6 +147,52 @@ fn memory_and_disk_match_golden_and_support_projection() -> Result<()> {
         pred.streams = Some(Default::default());
         assert!(part.prune_blocks(&pred)?.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn block_pruning_uses_column_bloom_and_numeric_statistics() -> Result<()> {
+    let mut rows = Vec::new();
+    for i in 0..200_u32 {
+        let mut record = row(1, 1000 + i64::from(i), "message");
+        record.record.fields = BTreeMap::from([
+            (
+                "host".into(),
+                Utf8(format!("service-{:016x}", i.wrapping_mul(2_654_435_761))),
+            ),
+            ("code".into(), Int64(200 + i64::from(i))),
+            ("fixed".into(), Int64(500)),
+        ]);
+        rows.push(record);
+    }
+    let part = NativePart::build("prune".into(), &rows)?;
+    let locs = part.prune_blocks(&PushdownPredicate::default())?;
+    assert_eq!(locs.len(), 1);
+    let loc = &locs[0];
+    let tokens = |column: &str, tokens: &[&str]| ColumnPrune::Tokens {
+        column: column.into(),
+        tokens: tokens.iter().map(|t| (*t).into()).collect(),
+    };
+    let numeric = |column: &str, cmp: Cmp, bound: f64| ColumnPrune::Numeric {
+        column: column.into(),
+        cmp,
+        bound,
+    };
+    // A column absent from the block can never satisfy a positive field filter.
+    assert!(!part.block_may_match(loc, &[tokens("missing", &["x"])])?);
+    assert!(!part.block_may_match(loc, &[numeric("missing", Cmp::Gt, 0.0)])?);
+    // Ordinary-column Bloom pruning.
+    assert!(part.block_may_match(loc, &[tokens("host", &["service"])])?);
+    assert!(!part.block_may_match(loc, &[tokens("host", &["notfound"])])?);
+    // Stored min/max statistics, including Constant columns.
+    assert!(!part.block_may_match(loc, &[numeric("code", Cmp::Gt, 400.0)])?);
+    assert!(part.block_may_match(loc, &[numeric("code", Cmp::Gt, 350.0)])?);
+    assert!(!part.block_may_match(loc, &[numeric("code", Cmp::Lt, 200.0)])?);
+    assert!(part.block_may_match(loc, &[numeric("code", Cmp::Ne, 300.0)])?);
+    assert!(!part.block_may_match(loc, &[numeric("fixed", Cmp::Gt, 500.0)])?);
+    assert!(part.block_may_match(loc, &[numeric("fixed", Cmp::Ge, 500.0)])?);
+    assert!(!part.block_may_match(loc, &[numeric("fixed", Cmp::Ne, 500.0)])?);
+    assert!(part.block_may_match(loc, &[numeric("fixed", Cmp::Ne, 499.0)])?);
     Ok(())
 }
 

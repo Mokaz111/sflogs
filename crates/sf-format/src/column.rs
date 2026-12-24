@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Buf;
 use sf_codec::{Encoding, MAX_BYTES, decode_column, decode_timestamps, encode_column};
-use sf_types::{ColumnBatch, ColumnData, NamedColumn, ScalarValue as Value};
+use sf_types::{Cmp, ColumnBatch, ColumnData, ColumnPrune, NamedColumn, ScalarValue as Value};
 
 use crate::io::{Files, HEADERS, OFFSETS, RangeReader, Span, TIME, bloom_file, string, value_file};
 use crate::{BlockLocator, NativePart};
@@ -143,6 +143,8 @@ struct Header<'a> {
     crc: u32,
     bloom_crc: u32,
     constant: Option<&'a [u8]>,
+    min: Option<&'a [u8]>,
+    max: Option<&'a [u8]>,
 }
 
 impl<'a> Header<'a> {
@@ -164,6 +166,8 @@ impl<'a> Header<'a> {
             "Bloom range and CRC disagree"
         );
         let mut constant = None;
+        let mut min = None;
+        let mut max = None;
         let mut seen = [false; 4];
         while !src.is_empty() {
             let kind = src.try_get_u8()?;
@@ -180,6 +184,11 @@ impl<'a> Header<'a> {
                         "statistics not defined for this encoding"
                     );
                     validate_stat(data, physical)?;
+                    if kind == 1 {
+                        min = Some(data);
+                    } else {
+                        max = Some(data);
+                    }
                 }
                 3 => constant = Some(data),
                 _ => {} // length-delimited optional extension
@@ -205,7 +214,36 @@ impl<'a> Header<'a> {
             crc,
             bloom_crc,
             constant,
+            min,
+            max,
         })
+    }
+
+    fn numeric_bounds(&self) -> Option<(f64, f64)> {
+        if let Some(payload) = self.constant {
+            if payload.len() != 15
+                || payload[0] != Encoding::Constant as u8
+                || payload[1] != 0
+                || payload[6] != self.physical
+            {
+                return None;
+            }
+            let bytes: [u8; 8] = payload[7..].try_into().ok()?;
+            let value = match self.physical {
+                3 => i64::from_le_bytes(bytes) as f64,
+                4 => f64::from_le_bytes(bytes),
+                _ => return None,
+            };
+            return Some((value, value));
+        }
+        if !matches!(self.physical, 3 | 4) {
+            return None;
+        }
+        let (min, max) = (
+            scalar_stat(self.min?, self.physical)?,
+            scalar_stat(self.max?, self.physical)?,
+        );
+        (min <= max).then_some((min, max))
     }
 
     fn decode(&self, name: String, rows: usize, data: &[u8]) -> Result<NamedColumn> {
@@ -234,6 +272,33 @@ impl<'a> Header<'a> {
             );
         }
         Ok(column)
+    }
+}
+
+fn scalar_stat(data: &[u8], physical: u8) -> Option<f64> {
+    if data.len() != 9 || data[0] != physical {
+        return None;
+    }
+    let bytes: [u8; 8] = data[1..].try_into().ok()?;
+    match physical {
+        3 => Some(i64::from_le_bytes(bytes) as f64),
+        4 => Some(f64::from_le_bytes(bytes)),
+        _ => None,
+    }
+}
+
+/// Mirrors the row filter's `f64` comparisons; NaN bounds simply avoid pruning.
+fn numeric_may_match(cmp: Cmp, bound: f64, min: f64, max: f64) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let (Some(min_cmp), Some(max_cmp)) = (min.partial_cmp(&bound), max.partial_cmp(&bound)) else {
+        return true;
+    };
+    match cmp {
+        Cmp::Gt => max_cmp == Greater,
+        Cmp::Ge => max_cmp == Greater || max_cmp == Equal,
+        Cmp::Lt => min_cmp == Less,
+        Cmp::Le => min_cmp == Less || min_cmp == Equal,
+        Cmp::Ne => !(min == max && min == bound),
     }
 }
 
@@ -372,9 +437,10 @@ impl NativePart {
         Ok(batch)
     }
 
-    /// Negative Bloom results skip a block. Missing filters never reject rows.
-    pub fn may_contain_tokens(&self, loc: &BlockLocator, tokens: &[&str]) -> Result<bool> {
-        if tokens.is_empty() {
+    /// Apply conservative pruning hints to one block. `Ok(false)` means no row
+    /// in the block can satisfy any hint's positive predicate.
+    pub fn block_may_match(&self, loc: &BlockLocator, prunes: &[ColumnPrune]) -> Result<bool> {
+        if prunes.is_empty() {
             return Ok(true);
         }
         let index = loc.offsets.read(&*self.storage.reader(OFFSETS)?, None)?;
@@ -382,21 +448,78 @@ impl NativePart {
         let count = src.try_get_u32_le()? as usize;
         let (entries, trailing) = src.as_chunks::<8>();
         ensure!(
-            entries.len() == count && trailing.is_empty() && count > 0,
+            entries.len() == count
+                && trailing.is_empty()
+                && count > 0
+                && key(&entries[0]) == 0
+                && offset(&entries[0]) == 4
+                && entries
+                    .windows(2)
+                    .all(|p| key(&p[0]) < key(&p[1]) && offset(&p[0]) < offset(&p[1])),
             "invalid header index"
         );
         let headers = loc.headers.read(&*self.storage.reader(HEADERS)?, None)?;
-        let start = offset(&entries[0]);
-        let end = entries.get(1).map_or(headers.len(), offset);
-        let header = Header::parse(0, headers.get(start..end).context("header out of bounds")?)?;
-        if header.bloom == Span::default() {
+        ensure!(
+            headers.as_slice().try_get_u32_le()? as usize == count,
+            "header count mismatch"
+        );
+        let mut readers = HashMap::<String, Box<dyn RangeReader>>::new();
+        for prune in prunes {
+            let column = match prune {
+                ColumnPrune::Tokens { column, .. } | ColumnPrune::Numeric { column, .. } => column,
+            };
+            let Some(&id) = self.ids.get(column) else {
+                return Ok(false);
+            };
+            let Ok(i) = entries.binary_search_by_key(&id, key) else {
+                return Ok(false);
+            };
+            let start = offset(&entries[i]);
+            let end = entries.get(i + 1).map_or(headers.len(), offset);
+            let header =
+                Header::parse(id, headers.get(start..end).context("header out of bounds")?)?;
+            match prune {
+                ColumnPrune::Tokens { tokens, .. } => {
+                    if tokens.is_empty() || header.bloom == Span::default() {
+                        continue;
+                    }
+                    let file = bloom_file(id, self.shards[id as usize]);
+                    if !readers.contains_key(&file) {
+                        readers.insert(file.clone(), self.storage.reader(&file)?);
+                    }
+                    let raw = header
+                        .bloom
+                        .read(&*readers[&file], Some(header.bloom_crc))?;
+                    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+                    if !sf_index::bloom::may_contain_tokens(&raw, header.crc, &tokens)? {
+                        return Ok(false);
+                    }
+                }
+                ColumnPrune::Numeric { cmp, bound, .. } => {
+                    if let Some((min, max)) = header.numeric_bounds()
+                        && !numeric_may_match(*cmp, *bound, min, max)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Negative `_msg` Bloom results skip a block. Missing filters never reject rows.
+    pub fn may_contain_tokens(&self, loc: &BlockLocator, tokens: &[&str]) -> Result<bool> {
+        if tokens.is_empty() {
             return Ok(true);
         }
-        let file = bloom_file(0, 0);
-        let raw = header
-            .bloom
-            .read(&*self.storage.reader(&file)?, Some(header.bloom_crc))?;
-        sf_index::bloom::may_contain_tokens(&raw, header.crc, tokens)
+        let owned = tokens.iter().map(|token| (*token).to_owned()).collect();
+        self.block_may_match(
+            loc,
+            &[ColumnPrune::Tokens {
+                column: "_msg".into(),
+                tokens: owned,
+            }],
+        )
     }
 }
 

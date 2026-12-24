@@ -104,6 +104,29 @@ impl TimeRange {
     }
 }
 
+/// Numeric comparison shared by LogsQL filters and column-level pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmp {
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A block-level pruning hint that can only discard blocks, never rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnPrune {
+    /// Positive field equality: every token must exist in the column's Bloom.
+    Tokens { column: String, tokens: Vec<String> },
+    /// Numeric comparison that the column's stored min/max may rule out.
+    Numeric {
+        column: String,
+        cmp: Cmp,
+        bound: f64,
+    },
+}
+
 pub fn canonical_stream(labels: &StreamLabels) -> String {
     let fields = labels
         .iter()
