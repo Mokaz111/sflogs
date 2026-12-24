@@ -1,7 +1,7 @@
-use super::{Cmp, Expr, Pipe, Query};
+use super::{Cmp, Expr, Pattern, Pipe, Query};
 use anyhow::{Context, Result, bail, ensure};
 use sf_ingest::parse_timestamp;
-use sf_types::{StreamLabels, TimeRange};
+use sf_types::{ColumnPrune, StreamLabels, TimeRange};
 
 impl Query {
     /// Parse a LogsQL filter and optional pipes.
@@ -35,16 +35,19 @@ impl Query {
         let mut labels = StreamLabels::new();
         let mut stream_regex = Vec::new();
         let mut bloom = Vec::new();
+        let mut prunes = Vec::new();
         let mut saw_time = false;
         let bloom_safe = filter.collect_simple(
             &mut range,
             &mut labels,
             &mut stream_regex,
             &mut bloom,
+            &mut prunes,
             &mut saw_time,
         )?;
         if !bloom_safe {
             bloom.clear();
+            prunes.clear();
         }
         let limit = pipes.iter().rev().find_map(|pipe| match pipe {
             Pipe::Limit(n) => Some(*n),
@@ -58,6 +61,7 @@ impl Query {
             pipes,
             filter,
             bloom,
+            prunes,
         })
     }
 }
@@ -69,6 +73,7 @@ impl Expr {
         labels: &mut StreamLabels,
         regex: &mut Vec<(String, String)>,
         bloom: &mut Vec<String>,
+        prunes: &mut Vec<ColumnPrune>,
         saw_time: &mut bool,
     ) -> Result<bool> {
         match self {
@@ -76,7 +81,7 @@ impl Expr {
             Self::And(items) => {
                 let mut safe = true;
                 for item in items {
-                    safe &= item.collect_simple(range, labels, regex, bloom, saw_time)?;
+                    safe &= item.collect_simple(range, labels, regex, bloom, prunes, saw_time)?;
                 }
                 Ok(safe)
             }
@@ -91,7 +96,7 @@ impl Expr {
                 Ok(true)
             }
             Self::StreamRe(name, pattern) => {
-                regex.push((name.clone(), pattern.clone()));
+                regex.push((name.clone(), pattern.source.clone()));
                 Ok(true)
             }
             Self::Token(token) => {
@@ -107,11 +112,34 @@ impl Expr {
                 );
                 Ok(true)
             }
-            Self::FieldEq(_, _)
-            | Self::FieldHas(_, _)
-            | Self::FieldCmp(_, _, _)
-            | Self::FieldRe(_, _)
-            | Self::FieldAny(_) => Ok(true),
+            Self::FieldEq(name, value) => {
+                // Null rows render as "null" in field filters but are absent from Bloom.
+                if !matches!(name.as_str(), "_time" | "_stream") && value != "null" {
+                    let tokens: Vec<String> = value
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|token| !token.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if !tokens.is_empty() {
+                        prunes.push(ColumnPrune::Tokens {
+                            column: name.clone(),
+                            tokens,
+                        });
+                    }
+                }
+                Ok(true)
+            }
+            Self::FieldCmp(name, cmp, bound) => {
+                if !matches!(name.as_str(), "_time" | "_msg" | "_stream") {
+                    prunes.push(ColumnPrune::Numeric {
+                        column: name.clone(),
+                        cmp: *cmp,
+                        bound: *bound,
+                    });
+                }
+                Ok(true)
+            }
+            Self::FieldHas(_, _) | Self::FieldRe(_, _) | Self::FieldAny(_) => Ok(true),
             Self::Or(_) | Self::Not(_) | Self::Prefix(_) => Ok(false),
         }
     }
@@ -240,7 +268,7 @@ impl<'a> Parser<'a> {
             if let Some(tail) = self.rest.strip_prefix("=~") {
                 self.rest = tail;
                 self.skip();
-                items.push(Expr::StreamRe(name, quoted(&mut self.rest)?));
+                items.push(Expr::StreamRe(name, Pattern::new(quoted(&mut self.rest)?)?));
             } else {
                 self.rest = self
                     .rest
@@ -292,7 +320,7 @@ impl<'a> Parser<'a> {
         }
         if let Some(rest) = self.rest.strip_prefix('~') {
             self.rest = rest;
-            return Ok(Some(Expr::FieldRe(name, self.value()?)));
+            return Ok(Some(Expr::FieldRe(name, Pattern::new(self.value()?)?)));
         }
         for (token, cmp) in [
             (">=", Cmp::Ge),
@@ -352,6 +380,7 @@ impl<'a> Parser<'a> {
                 pipes: Vec::new(),
                 filter: self.or_expr()?,
                 bloom: Vec::new(),
+                prunes: Vec::new(),
             })),
             "sort" => {
                 self.skip();
@@ -368,7 +397,8 @@ impl<'a> Parser<'a> {
                 self.skip();
                 let desc = if desc {
                     self.rest = self.rest.strip_prefix(')').context("missing `)`")?;
-                    self.keyword("desc") || true
+                    let _ = self.keyword("desc");
+                    true
                 } else {
                     self.keyword("desc")
                 };

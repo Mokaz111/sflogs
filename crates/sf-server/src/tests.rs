@@ -813,3 +813,43 @@ async fn small_streams_share_one_block_and_keep_their_labels() -> Result<()> {
     writers.join();
     Ok(())
 }
+
+#[tokio::test]
+async fn field_pruning_preserves_query_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec!["app".into()],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    send(
+        &app,
+        "/insert/jsonline",
+        r#"{"_time":1797552000000000001,"app":"cart","_msg":"first","host":"api-1","code":100,"fixed":500}
+{"_time":1797552000000000002,"app":"cart","_msg":"second","host":"api-2","code":200,"fixed":500}
+{"_time":1797552000000000003,"app":"cart","_msg":"third","host":"api-1","code":300,"fixed":500}"#,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    send(&app, "/internal/force_flush", "", StatusCode::NO_CONTENT).await;
+    assert_eq!(query(&app, r#"host:="api-2""#).await.len(), 1);
+    assert_eq!(query(&app, r#"code:>200"#).await.len(), 1);
+    assert_eq!(query(&app, r#"code:>=200"#).await.len(), 2);
+    assert_eq!(query(&app, r#"code:<200"#).await.len(), 1);
+    assert_eq!(query(&app, r#"code:!=200"#).await.len(), 2);
+    assert_eq!(query(&app, r#"fixed:>=500"#).await.len(), 3);
+    assert!(query(&app, r#"fixed:!=500"#).await.is_empty());
+    assert!(query(&app, r#"missing:="x""#).await.is_empty());
+    assert_eq!(query(&app, r#"host:~"api-[12]""#).await.len(), 3);
+    drop(app);
+    readers.join();
+    writers.join();
+    Ok(())
+}
