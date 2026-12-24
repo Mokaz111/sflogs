@@ -85,7 +85,12 @@ impl Pipe {
     }
 }
 
-pub fn batch_rows(batch: &ColumnBatch, labels: &StreamLabels) -> Vec<Row> {
+/// `labels_of` returns the labels of one row. A batch that packs several small
+/// streams holds rows with different labels.
+pub fn batch_rows<'l>(
+    batch: &ColumnBatch,
+    labels_of: impl Fn(&ColumnBatch, usize) -> &'l StreamLabels,
+) -> Vec<Row> {
     let indices: Vec<usize> = match &batch.selection {
         Some(selection) => selection.iter().map(|row| *row as usize).collect(),
         None => (0..batch.num_rows).collect(),
@@ -99,7 +104,7 @@ pub fn batch_rows(batch: &ColumnBatch, labels: &StreamLabels) -> Vec<Row> {
             }
             Row {
                 time: batch.timestamps[row],
-                labels: labels.clone(),
+                labels: labels_of(batch, row).clone(),
                 fields,
             }
         })

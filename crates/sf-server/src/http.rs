@@ -361,7 +361,7 @@ fn stream(
             let indices = batch.selection.as_deref();
             for index in 0..indices.map_or(batch.num_rows, <[u32]>::len) {
                 let row = indices.map_or(index, |v| v[index] as usize);
-                buf.extend(render_row(&batch, row, &labels)?);
+                buf.extend(render_row(&batch, row, &labels[&batch.stream_ids[row]])?);
                 if buf.len() >= 65536
                     && tx
                         .blocking_send(Ok(std::mem::take(&mut buf).into()))

@@ -10,7 +10,7 @@ pub use column::{Encoding, decode_column, encode_column};
 pub use crc32c::crc32c;
 pub use frame::{decode_frame, encode_frame};
 pub use integer::{pack, read_varint, unpack, unzigzag, write_varint, zigzag};
-pub use timestamp::{decode_timestamps, encode_timestamps};
+pub use timestamp::{decode_timestamps, encode_restarting_timestamps, encode_timestamps};
 
 use sf_types::{Error, Result};
 

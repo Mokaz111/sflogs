@@ -6,6 +6,7 @@ use bytes::Buf;
 use sf_codec::{Encoding, MAX_BYTES, decode_column, decode_timestamps, encode_column};
 use sf_types::{Cmp, ColumnBatch, ColumnData, ColumnPrune, NamedColumn, ScalarValue as Value};
 
+use crate::index::decode_runs;
 use crate::io::{Files, HEADERS, OFFSETS, RangeReader, Span, TIME, bloom_file, string, value_file};
 use crate::{BlockLocator, NativePart};
 
@@ -341,18 +342,36 @@ impl NativePart {
         projection: &[String],
     ) -> Result<ColumnBatch> {
         let rows = loc.rows as usize;
-        let times = loc.timestamps.read(&*self.storage.reader(TIME)?, None)?;
+        let reader = self.storage.reader(TIME)?;
+        let times = loc.timestamps.read(&*reader, None)?;
         let timestamps = decode_timestamps(&times)?;
         ensure!(
             timestamps.len() == rows
-                && timestamps[0] == loc.min_ts
-                && timestamps[rows - 1] == loc.max_ts,
+                && timestamps.iter().min() == Some(&loc.min_ts)
+                && timestamps.iter().max() == Some(&loc.max_ts),
             "timestamp index mismatch"
         );
+        let stream_ids = if loc.streams == Span::default() {
+            vec![loc.stream_id; rows]
+        } else {
+            let runs = loc.streams.read(&*reader, None)?;
+            let ids = decode_runs(&runs, loc.stream_id, rows)?;
+            ensure!(
+                ids[rows - 1] == loc.last_stream
+                    && ids.iter().all(|id| self.meta.streams.contains_key(id))
+                    // Time may only restart where the stream changes.
+                    && ids
+                        .windows(2)
+                        .zip(timestamps.windows(2))
+                        .all(|(a, t)| a[0] != a[1] || t[0] <= t[1]),
+                "stream runs disagree with block index"
+            );
+            ids
+        };
         let mut batch = ColumnBatch {
             num_rows: rows,
             timestamps,
-            stream_ids: vec![loc.stream_id; rows],
+            stream_ids,
             columns: Vec::new(),
             selection: None,
         };

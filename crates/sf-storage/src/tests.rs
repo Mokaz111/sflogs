@@ -287,3 +287,43 @@ fn migrate_legacy_partitions_to_default_tenant() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn compaction_keeps_streams_that_share_a_block() -> Result<()> {
+    use sf_format::{PartScanner, PushdownPredicate};
+    // Two tiny streams per part; compaction packs all of them into one block.
+    let dir = tempdir()?;
+    let db = Storage::open(dir.path(), 1)?;
+    for i in 0..4 {
+        db.insert(vec![
+            row(10 + i, &format!("app-{i}")),
+            row(10 + i, &format!("app-{i}b")),
+        ])?;
+        db.flush()?;
+    }
+    let rows = |db: &Storage| -> Result<Vec<(i64, String)>> {
+        let mut rows = Vec::new();
+        for day in db.snapshot(TimeRange::ALL)?.iter() {
+            for part in &day.parts {
+                for loc in part.prune_blocks(&PushdownPredicate::default())? {
+                    let batch = part.scan_block(&loc, &[])?;
+                    for i in 0..batch.num_rows {
+                        let labels = day.streams.get_stream_labels(batch.stream_ids[i])?;
+                        rows.push((batch.timestamps[i], labels.unwrap()["app"].clone()));
+                    }
+                }
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    };
+    let before = rows(&db)?;
+    assert_eq!(before.len(), 8);
+    db.compact()?;
+    let snapshot = db.snapshot(TimeRange::ALL)?;
+    let part = &snapshot[0].parts[0];
+    assert_eq!((snapshot[0].parts.len(), part.meta.blocks), (1, 1));
+    assert_eq!(part.meta.streams.len(), 8);
+    assert_eq!(rows(&db)?, before);
+    Ok(())
+}

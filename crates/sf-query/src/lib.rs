@@ -116,6 +116,16 @@ impl Query {
     }
 
     pub fn filter_with_labels(&self, batch: &mut ColumnBatch, labels: &StreamLabels) -> Result<()> {
+        self.filter_with(batch, |_, _| Ok(labels))
+    }
+
+    /// Like [`Self::filter_with_labels`], for a batch whose rows come from
+    /// several streams: `labels_of` resolves the labels of one row.
+    pub fn filter_with<'l>(
+        &self,
+        batch: &mut ColumnBatch,
+        labels_of: impl Fn(&ColumnBatch, usize) -> Result<&'l StreamLabels>,
+    ) -> Result<()> {
         ensure!(
             batch.timestamps.len() == batch.num_rows,
             "invalid timestamp count"
@@ -130,9 +140,10 @@ impl Query {
             None => (0..rows).collect(),
         };
         for row in source {
+            let (batch, index) = (&*batch, row as usize);
             if self
                 .filter
-                .matches_row(batch, row as usize, labels)
+                .matches_row(batch, index, labels_of(batch, index)?)
                 .unwrap_or(false)
             {
                 kept.push(row);

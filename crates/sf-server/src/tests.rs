@@ -691,6 +691,129 @@ async fn vector_zstd_jsonline_and_elasticsearch_bulk() -> Result<()> {
     Ok(())
 }
 
+/// Names of every file called `name` below `dir`, at any depth.
+fn find(dir: &std::path::Path, name: &str) -> Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(find(&path, name)?);
+        } else if path.file_name().is_some_and(|n| n == name) {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn small_streams_share_one_block_and_keep_their_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let start = 1_797_552_000_000_000_000_i64;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec![],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    // Twenty streams of three short lines each.
+    let mut body = String::new();
+    for stream in 0..20 {
+        for line in 0..3 {
+            body.push_str(&format!(
+                r#"{{"_time":{},"app":"svc-{stream}","_msg":"line {stream}/{line}"}}"#,
+                start + (stream * 3 + line) as i64
+            ));
+            body.push('\n');
+        }
+    }
+    send(&app, "/insert/jsonline", &body, StatusCode::NO_CONTENT).await;
+    send(&app, "/internal/force_flush", "", StatusCode::NO_CONTENT).await;
+
+    let expected: Vec<_> = (0..20)
+        .flat_map(|stream| {
+            (0..3).map(move |line| {
+                json!({"_time": start + (stream * 3 + line) as i64, "app": format!("svc-{stream}"),
+                    "_stream": format!(r#"{{app="svc-{stream}"}}"#), "_msg": format!("line {stream}/{line}")})
+            })
+        })
+        .collect();
+    assert_eq!(query(&app, "*").await, expected);
+    // Rows of other streams in the same block never leak into a result.
+    let one = query(&app, r#"{app="svc-7"}"#).await;
+    assert_eq!(one, expected[21..24]);
+    let some = query(&app, r#"{app=~"svc-1[0-2]"}"#).await;
+    assert_eq!(some.len(), 9);
+    assert!(some.iter().all(|row| row["_stream"] != one[0]["_stream"]));
+    assert_eq!(
+        query(&app, r#"{app="svc-7"} "line 7/1""#).await,
+        expected[22..23]
+    );
+    assert!(query(&app, r#"{app="svc-7"} missing"#).await.is_empty());
+    assert!(query(&app, r#"{app="svc-99"}"#).await.is_empty());
+    // The streaming renderer also resolves the labels of each row.
+    let streamed = send(
+        &app,
+        "/select/logsql/query",
+        "query=* | limit 60",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(streamed, expected);
+    let hits = send(
+        &app,
+        "/select/logsql/hits",
+        "query=*&step=1h",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(hits[0]["hits"][0]["count"], 60);
+
+    // All twenty streams were sealed into a single V2 block.
+    let metas: Vec<_> = find(dir.path(), "metadata.json")?
+        .into_iter()
+        .filter(|path| path.components().any(|c| c.as_os_str() == "datadb"))
+        .collect();
+    let [meta] = metas.as_slice() else {
+        anyhow::bail!("expected one part");
+    };
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta)?)?;
+    assert_eq!(meta["format_version"], 2);
+    assert_eq!(
+        (meta["rows"].as_u64(), meta["blocks"].as_u64()),
+        (Some(60), Some(1))
+    );
+    assert_eq!(meta["streams"].as_object().unwrap().len(), 20);
+    drop(app);
+    readers.join();
+    writers.join();
+
+    // The same part after a restart.
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 1)?),
+        stream_fields: vec![],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    assert_eq!(query(&app, r#"{app=~"svc-(9|19)"}"#).await.len(), 6);
+    assert_eq!(query(&app, "*").await, expected);
+    drop(app);
+    readers.join();
+    writers.join();
+    Ok(())
+}
+
 #[tokio::test]
 async fn field_pruning_preserves_query_results() -> Result<()> {
     let dir = tempfile::tempdir()?;

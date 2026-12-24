@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bytes::Bytes;
-use sf_format::{NativePart, PartScanner, PushdownPredicate, RangeReader};
+use sf_format::{NativePart, PartMeta, PartScanner, PushdownPredicate, RangeReader};
 use sf_types::{Cmp, ColumnBatch, ColumnPrune, InputRecord, LogRecord, ScalarValue::*, TimeRange};
 use tempfile::tempdir;
 
@@ -60,6 +60,38 @@ fn scan(part: &dyn PartScanner) -> Result<Vec<ColumnBatch>> {
         .collect()
 }
 
+/// Row content, independent of how rows were grouped into blocks.
+fn records(
+    batches: &[ColumnBatch],
+) -> Vec<(i64, u64, String, BTreeMap<String, sf_types::ScalarValue>)> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows).map(|i| {
+                let mut fields = BTreeMap::new();
+                for column in &batch.columns {
+                    match column.value(i) {
+                        Missing => {}
+                        value => {
+                            fields.insert(column.name.clone(), value);
+                        }
+                    }
+                }
+                let message = batch
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "_msg")
+                    .and_then(|c| match c.value(i) {
+                        Utf8(text) => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (batch.timestamps[i], batch.stream_ids[i], message, fields)
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn fixed_v1_part_decodes() -> Result<()> {
     let part = NativePart::open(&golden())?;
@@ -110,22 +142,26 @@ fn fixed_v1_part_decodes() -> Result<()> {
 
 #[test]
 fn memory_and_disk_match_golden_and_support_projection() -> Result<()> {
-    let expected = scan(&NativePart::open(&golden())?)?;
+    let golden = NativePart::open(&golden())?;
+    let expected = records(&scan(&golden)?);
     let memory = NativePart::build("memory".into(), &sample())?;
     let dir = tempdir()?;
     memory.write_to(dir.path())?;
     assert!(memory.write_to(dir.path()).is_err());
     let disk = NativePart::open(dir.path())?;
     assert_eq!(memory.meta, disk.meta);
-    for part in [memory, disk] {
-        assert_eq!(scan(&part)?, expected);
-        let mut pred = PushdownPredicate {
-            range: TimeRange { start: 20, end: 21 },
-            streams: Some([7].into_iter().collect()),
-        };
-        let locs = part.prune_blocks(&pred)?;
+    // Both streams are tiny, so V2 packs them into a single block: time is
+    // no longer monotonic inside the block, and rows keep their own stream.
+    assert_eq!(memory.meta.blocks, 1);
+    for part in [&memory, &disk] {
+        let locs = part.prune_blocks(&PushdownPredicate::default())?;
         assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].stream_id, 7);
+        assert_eq!((locs[0].stream_id, locs[0].last_stream), (7, u64::MAX));
+        let batches = scan(part)?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].stream_ids, [7, 7, 7, 7, u64::MAX]);
+        assert_eq!(batches[0].timestamps, [11, 11, 15, 20, 5]);
+        assert_eq!(records(&batches), expected);
         let b = part.scan_block(&locs[0], &["ok".into(), "_msg".into(), "unknown".into()])?;
         assert_eq!(b.columns.len(), 3);
         assert_eq!(b.columns[0].value(1), Missing);
@@ -134,19 +170,151 @@ fn memory_and_disk_match_golden_and_support_projection() -> Result<()> {
         let times = part.scan_block(&locs[0], &["_time".into(), "_stream".into()])?;
         assert!(times.columns.is_empty());
         assert_eq!(times.timestamps, b.timestamps);
-        pred.streams = Some([u64::MAX].into_iter().collect());
-        assert!(part.prune_blocks(&pred)?.is_empty());
-        pred.range = TimeRange::ALL;
-        let locs = part.prune_blocks(&pred)?;
-        assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].stream_id, u64::MAX);
-        assert_eq!(
-            part.scan_block(&locs[0], &["code".into()])?.columns[0].value(0),
-            Missing
-        );
-        pred.streams = Some(Default::default());
-        assert!(part.prune_blocks(&pred)?.is_empty());
+        assert_eq!(times.stream_ids, b.stream_ids);
+        // The block spans 7..=u64::MAX, so only a selection inside that range
+        // makes it a candidate.
+        for (selected, hits) in [([7], 1), ([u64::MAX], 1), ([8], 1), ([1], 0)] {
+            let pred = PushdownPredicate {
+                range: TimeRange::ALL,
+                streams: Some(selected.into_iter().collect()),
+            };
+            assert_eq!(part.prune_blocks(&pred)?.len(), hits, "{selected:?}");
+        }
     }
+    // Single-stream blocks, as V1 writes them, are pruned exactly.
+    let mut pred = PushdownPredicate {
+        range: TimeRange { start: 20, end: 21 },
+        streams: Some([7].into_iter().collect()),
+    };
+    let locs = golden.prune_blocks(&pred)?;
+    assert_eq!(locs.len(), 1);
+    assert_eq!((locs[0].stream_id, locs[0].last_stream), (7, 7));
+    pred.streams = Some([u64::MAX].into_iter().collect());
+    assert!(golden.prune_blocks(&pred)?.is_empty());
+    pred.range = TimeRange::ALL;
+    let locs = golden.prune_blocks(&pred)?;
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].stream_id, u64::MAX);
+    assert_eq!(
+        golden.scan_block(&locs[0], &["code".into()])?.columns[0].value(0),
+        Missing
+    );
+    pred.streams = Some(Default::default());
+    assert!(golden.prune_blocks(&pred)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn small_streams_share_blocks_and_keep_their_rows() -> Result<()> {
+    // 200 one-line streams: as separate blocks each would spend more bytes on
+    // frames and headers than on its rows.
+    let rows: Vec<_> = (0..200_i64)
+        .flat_map(|s| (0..3).map(move |i| row(s as u64, 1_000 * s + i, &format!("line {s}/{i}"))))
+        .collect();
+    let part = NativePart::build("merged".into(), &rows)?;
+    assert_eq!(part.meta.format_version, 2);
+    assert_eq!(part.meta.blocks, 1);
+    assert_eq!(part.meta.streams.len(), 200);
+    assert!(part.meta.compressed_bytes < part.meta.raw_bytes);
+    let dir = tempdir()?;
+    part.write_to(dir.path())?;
+    let disk = NativePart::open(dir.path())?;
+    disk.verify()?;
+    for part in [&part, &disk] {
+        let locs = part.prune_blocks(&PushdownPredicate::default())?;
+        assert_eq!(locs.len(), 1);
+        assert_eq!(
+            (locs[0].stream_id, locs[0].last_stream, locs[0].rows),
+            (0, 199, 600)
+        );
+        let batch = part.scan_block(&locs[0], &[])?;
+        for (i, input) in rows.iter().enumerate() {
+            assert_eq!(
+                (batch.stream_ids[i], batch.timestamps[i]),
+                (input.record.stream_id, input.record.timestamp)
+            );
+            assert_eq!(
+                batch.columns[0].value(i),
+                Utf8(input.record.message.clone())
+            );
+        }
+        for (selected, hits) in [([199], 1), ([200], 0)] {
+            let pred = PushdownPredicate {
+                range: TimeRange::ALL,
+                streams: Some(selected.into_iter().collect()),
+            };
+            assert_eq!(part.prune_blocks(&pred)?.len(), hits);
+        }
+    }
+    Ok(())
+}
+
+/// Overwrite bytes of a stored frame and reseal its checksum and the manifest.
+fn patch(dir: &Path, file: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+    let path = dir.join(file);
+    let mut data = fs::read(&path)?;
+    assert_eq!(data[16], 0, "frame is compressed");
+    data[24 + offset..24 + offset + bytes.len()].copy_from_slice(bytes);
+    let crc = sf_codec::crc32c(&[&data[..20], &data[24..]].concat());
+    data[20..24].copy_from_slice(&crc.to_le_bytes());
+    let file_crc = sf_codec::crc32c(&data);
+    fs::write(&path, &data)?;
+    let path = dir.join("metadata.json");
+    let mut meta: PartMeta = serde_json::from_slice(&fs::read(&path)?)?;
+    meta.files.get_mut(file).unwrap().crc32c = file_crc;
+    meta.metadata_crc32c = 0;
+    meta.metadata_crc32c = sf_codec::crc32c(&serde_json::to_vec(&meta)?);
+    fs::write(path, serde_json::to_vec(&meta)?)?;
+    Ok(())
+}
+
+#[test]
+fn merged_block_rejects_index_that_disagrees_with_its_streams() -> Result<()> {
+    let rows: Vec<_> = (0..5).map(|s| row(s, s as i64, "x")).collect();
+    let dir = tempdir()?;
+    NativePart::build("merged".into(), &rows)?.write_to(dir.path())?;
+    // One block holding streams 0..=4, so its index entry is stored raw.
+    // After the 4-byte count: stream, rows, min_ts, max_ts, three ranges,
+    // then the last stream at 64 and the runs range at 72.
+    let last_stream: &[u8] = &3_u64.to_le_bytes();
+    let cases = [
+        // Last stream not matching the page: rejected while pruning.
+        (&[("index.bin", 68, last_stream)][..], true),
+        // Page adjusted as well: the run frame is the remaining witness.
+        (
+            &[
+                ("index.bin", 68, last_stream),
+                ("metaindex.bin", 12, last_stream),
+            ][..],
+            false,
+        ),
+        // Several streams cannot claim a single-stream entry.
+        (&[("index.bin", 76, &[0; 12][..])][..], true),
+    ];
+    for (patches, rejected_by_index) in cases {
+        let copy = tempdir()?;
+        for entry in fs::read_dir(dir.path())? {
+            let entry = entry?;
+            fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+        }
+        for &(file, offset, bytes) in patches {
+            patch(copy.path(), file, offset, bytes)?;
+        }
+        let part = NativePart::open(copy.path())?;
+        let locs = part.prune_blocks(&PushdownPredicate::default());
+        if rejected_by_index {
+            assert!(locs.is_err(), "{patches:?}");
+            continue;
+        }
+        let loc = locs.unwrap()[0];
+        assert!(part.scan_block(&loc, &[]).is_err());
+        assert!(part.scan_block(&loc, &["_stream".into()]).is_err());
+    }
+    // Bit rot in the run frame itself is caught by its checksum.
+    flip(&dir.path().join("timestamps.bin"))?;
+    let part = NativePart::open(dir.path())?;
+    let loc = part.prune_blocks(&PushdownPredicate::default())?[0];
+    assert!(part.scan_block(&loc, &[]).is_err());
     Ok(())
 }
 
@@ -353,7 +521,15 @@ fn oversized_mixed_payload_retries_without_leaving_frames() -> Result<()> {
 
 #[test]
 fn metaindex_skips_unrelated_index_frames() -> Result<()> {
-    let rows: Vec<_> = (0..1100).map(|i| row(i, i as i64, "msg")).collect();
+    // Each one-row stream stays above the merge threshold, so it keeps a
+    // block of its own and the index spans two pages.
+    let rows: Vec<_> = (0..1100)
+        .map(|i| {
+            let mut row = row(i, i as i64, "msg");
+            row.raw_bytes = 1 << 16;
+            row
+        })
+        .collect();
     let part = NativePart::build("pages".into(), &rows)?;
     let dir = tempdir()?;
     part.write_to(dir.path())?;
@@ -393,4 +569,43 @@ fn invalid_inputs_fail_before_publishing() {
     assert!(NativePart::build("bad".into(), &rows).is_err());
     let huge = row(1, 0, &"x".repeat(sf_codec::MAX_BYTES));
     assert!(NativePart::build("bad".into(), &[huge]).is_err());
+}
+
+#[test]
+fn merged_block_cut_inside_a_stream_is_followed_by_its_remainder() -> Result<()> {
+    // Stream 0 is late and short; stream 1 starts earlier and is long enough
+    // to overflow the block budget, so the merged block is cut inside it.
+    let mut rows = vec![row(0, 5_000_000_000, "late"), row(0, 5_000_000_001, "late")];
+    for i in 0..40 {
+        let mut row = row(1, i, "early");
+        row.raw_bytes = 60 << 10;
+        rows.push(row);
+    }
+    let part = NativePart::build("cut".into(), &rows)?;
+    let locs = part.prune_blocks(&PushdownPredicate::default())?;
+    assert_eq!(locs.len(), 2);
+    assert_eq!((locs[0].stream_id, locs[0].last_stream), (0, 1));
+    assert_eq!((locs[1].stream_id, locs[1].last_stream), (1, 1));
+    assert_eq!(locs[0].max_ts, 5_000_000_001);
+    assert!(locs[0].max_ts > locs[1].min_ts);
+    let mut seen = Vec::new();
+    for loc in &locs {
+        let batch = part.scan_block(loc, &[])?;
+        for i in 0..batch.num_rows {
+            seen.push((batch.stream_ids[i], batch.timestamps[i]));
+        }
+    }
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|row| (row.record.stream_id, row.record.timestamp))
+        .collect();
+    assert_eq!(seen, expected);
+    // Only the first block is a candidate for the late stream.
+    let pred = PushdownPredicate {
+        range: TimeRange::ALL,
+        streams: Some([0].into_iter().collect()),
+    };
+    let locs = part.prune_blocks(&pred)?;
+    assert_eq!((locs.len(), locs[0].stream_id), (1, 0));
+    Ok(())
 }
