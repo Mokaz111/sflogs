@@ -711,6 +711,64 @@ async fn tenant_ids_lists_existing_tenants_and_rejects_account_header() -> Resul
     .await;
     assert_eq!(values[0]["values"][0]["value"], "cart");
     assert_eq!(values[0]["values"][0]["hits"], 1);
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        r#"{"_time":1797552000000000100,"app":"cart","_msg":"later"}"#,
+        "1",
+        "0",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let ranged = send_tenant(
+        &app,
+        "/select/logsql/query",
+        "query=*&start=1797552000000000100&end=1797552000000000100",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ranged.len(), 1);
+    assert_eq!(ranged[0]["_msg"], "later");
+    let ranged_hits = send_tenant(
+        &app,
+        "/select/logsql/hits",
+        "query=*&step=1h&start=1797552000000000100&end=1797552000000000100",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ranged_hits[0]["hits"][0]["count"], 1);
+    let ranged_names = send_tenant(
+        &app,
+        "/select/logsql/field_names",
+        "query=*&start=1797552000000000100&end=1797552000000000100",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    let msg_hits = ranged_names[0]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "_msg")
+        .unwrap()["hits"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(msg_hits, 1);
+    let ranged_stats = send_tenant(
+        &app,
+        "/select/logsql/stats_query",
+        "query=* | stats count() as total&start=1797552000000000100&end=1797552000000000100",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ranged_stats[0]["total"], 1);
     drop(app);
     readers.join();
     writers.join();

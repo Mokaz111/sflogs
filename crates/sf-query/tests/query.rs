@@ -117,6 +117,15 @@ fn dictionary_tokens_respect_unicode_boundaries_nulls_and_presence() {
 }
 
 #[test]
+fn plan_range_filters_wildcard_rows() {
+    let mut query = Query::parse("*", 0).unwrap();
+    query.range = TimeRange { start: 2, end: 3 };
+    let mut data = batch(&[1, 2, 3, 4], ColumnData::Missing);
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![1, 2]));
+}
+
+#[test]
 fn wildcard_does_not_require_a_message_or_expand_a_selection() {
     let query = Query::parse("*", 0).unwrap();
     assert_eq!(query.range, TimeRange::ALL);

@@ -405,7 +405,7 @@
       });
     }
     function fieldText(row, name) {
-      if (name === "_time") return row._time_text || "";
+      if (name === "_time") return formatTime(row._time_text || "");
       if (name === "_stream") return row._stream || "";
       const value = row[name];
       if (value == null) return "";
@@ -423,16 +423,24 @@
     }
     function formatTime(nsText) {
       if (!nsText) return "";
-      const ns = BigInt(nsText);
-      const ms = Number(ns / 1000000n);
-      const frac = String(ns % 1000000000n).padStart(9, "0");
-      const date = new Date(ms);
-      const offset = state.tz === "local" ? -date.getTimezoneOffset() / 60 : Number(state.tz);
-      const shifted = new Date(date.getTime() + offset * 3600e3);
-      const iso = shifted.toISOString();
-      return iso.slice(0, 10) + " " + iso.slice(11, 19) + "." + frac;
+      try {
+        const ns = toNs(nsText);
+        if (ns == null) return "";
+        const ms = Number(ns / 1000000n);
+        const frac = String(ns % 1000000000n).padStart(9, "0");
+        const date = new Date(ms);
+        const offset = state.tz === "local" ? -date.getTimezoneOffset() / 60 : Number(state.tz);
+        const shifted = new Date(date.getTime() + offset * 3600e3);
+        const iso = shifted.toISOString();
+        return iso.slice(0, 10) + " " + iso.slice(11, 19) + "." + frac;
+      } catch (error) {
+        return "";
+      }
     }
-    function formatTick(nsText) { return formatTime(nsText).slice(11, 19); }
+    function formatTick(nsText) {
+      const text = formatTime(nsText);
+      return text.length >= 19 ? text.slice(11, 19) : text;
+    }
     function rangeSeconds() {
       const bounds = state.queryBounds || rangeBounds();
       if (bounds.seconds) return bounds.seconds;
@@ -471,7 +479,7 @@
       const stepv = stepNs(step);
       const start = BigInt(bounds.start);
       const end = BigInt(bounds.end);
-      const map = new Map(hits.map((h) => [String(h.start), Number(h.count || 0)]));
+      const map = new Map(hits.map((h) => [String(toNs(h.start) ?? h.start), Number(h.count || 0)]));
       const out = [];
       for (let t = (start / stepv) * stepv; t < end; t += stepv) out.push({ start: String(t), count: map.get(String(t)) || 0 });
       return out.length ? out : hits;
@@ -686,7 +694,7 @@
       }
       if (state.view === "json") {
         root.innerHTML = "<pre class='json'></pre>";
-        root.firstChild.textContent = rows.map((row) => JSON.stringify(Object.assign({}, row, { _time: row._time_text }))).join("\n");
+        root.firstChild.textContent = rows.map((row) => JSON.stringify(Object.assign({}, row, { _time: formatTime(row._time_text) }))).join("\n");
         return;
       }
       root.replaceChildren();
@@ -698,7 +706,7 @@
         article.querySelector("time").textContent = formatTime(row._time_text);
         article.querySelector(".msg").textContent = row._msg || "";
         const kv = article.querySelector(".kv");
-        const entries = [["_time", formatTime(row._time_text)], ["_stream", row._stream || ""]].concat(Object.keys(row).filter((k) => k !== "_time_text").map((k) => [k, fieldText(row, k)]));
+        const entries = [["_time", formatTime(row._time_text)], ["_stream", row._stream || ""]].concat(Object.keys(row).filter((k) => !["_time", "_time_text", "_stream"].includes(k)).map((k) => [k, fieldText(row, k)]));
         for (const [k, v] of entries) {
           const a = document.createElement("span"); a.textContent = k;
           const b = document.createElement("span"); b.textContent = v;
@@ -877,7 +885,7 @@
           tr.innerHTML = "<td></td><td></td><td></td>";
           tr.children[0].textContent = item.name;
           tr.children[1].textContent = item.hits;
-          tr.children[2].textContent = ((item.hits / denom) * 100).toFixed(2) + "%";
+          tr.children[2].textContent = ((Number(item.hits) / denom) * 100).toFixed(2) + "%";
           tr.onclick = () => { $("ovField").value = item.name; loadOverviewValues(item.name); };
           body.append(tr);
         }

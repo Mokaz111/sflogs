@@ -146,6 +146,9 @@ impl Query {
         };
         for row in source {
             let (batch, index) = (&*batch, row as usize);
+            if !(self.range.start..=self.range.end).contains(&batch.timestamps[index]) {
+                continue;
+            }
             if self
                 .filter
                 .matches_row(batch, index, labels_of(batch, index)?)
