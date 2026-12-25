@@ -1,6 +1,6 @@
 use crate::{
     App, QueryStats,
-    execute::{QueryContext, QueryNodeExecutor, count_hits, materialize},
+    execute::{QueryContext, QueryNodeExecutor, count_hits, count_hits_by_field, materialize},
 };
 use anyhow::Result;
 use axum::{
@@ -490,8 +490,32 @@ pub async fn hits(
         plan.range.end = plan.range.end.min(parse_timestamp(&end).map_err(bad)?);
     }
     let step = parse_step(form.step.or(url.step).as_deref().unwrap_or("1m")).map_err(bad)?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let field = form.field.clone().or(url.field.clone()).unwrap_or_default();
     let pool = app.query.clone();
+    if field.is_empty() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pool.submit(move || {
+            let ctx = QueryContext {
+                tenant,
+                deadline: Instant::now() + Duration::from_secs(30),
+                cancelled: &|| false,
+            };
+            let result = app
+                .storage
+                .execute_plan(&plan, &ctx)
+                .and_then(|stream| count_hits(stream, step));
+            let _ = tx.send(result);
+        })
+        .map_err(busy)?;
+        let buckets = rx.await.map_err(|_| busy(()))?.map_err(internal)?;
+        let hits: Vec<_> = buckets
+            .into_iter()
+            .map(|(start, count)| serde_json::json!({"start": start.to_string(), "count": count}))
+            .collect();
+        return Ok(axum::Json(serde_json::json!({ "hits": hits })).into_response());
+    }
+    let group_field = field.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     pool.submit(move || {
         let ctx = QueryContext {
             tenant,
@@ -501,16 +525,73 @@ pub async fn hits(
         let result = app
             .storage
             .execute_plan(&plan, &ctx)
-            .and_then(|stream| count_hits(stream, step));
+            .and_then(|stream| count_hits_by_field(stream, step, &group_field));
         let _ = tx.send(result);
     })
     .map_err(busy)?;
-    let buckets = rx.await.map_err(|_| busy(()))?.map_err(internal)?;
-    let hits: Vec<_> = buckets
+    let groups = rx.await.map_err(|_| busy(()))?.map_err(internal)?;
+    let hits: Vec<_> = groups
         .into_iter()
-        .map(|(start, count)| serde_json::json!({"start": start.to_string(), "count": count}))
+        .map(|(value, buckets)| {
+            let total: u64 = buckets.iter().map(|(_, count)| *count).sum();
+            let timestamps: Vec<_> = buckets.iter().map(|(start, _)| start.to_string()).collect();
+            let values: Vec<_> = buckets.iter().map(|(_, count)| *count).collect();
+            serde_json::json!({
+                "fields": { field.clone(): value },
+                "timestamps": timestamps,
+                "values": values,
+                "total": total,
+            })
+        })
         .collect();
     Ok(axum::Json(serde_json::json!({ "hits": hits })).into_response())
+}
+
+pub async fn tenant_ids(
+    State(app): State<App>,
+    Query(url): Query<Params>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    if headers
+        .get("AccountID")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(bad("AccountID must be empty"));
+    }
+    let form: Params = if body.is_empty() {
+        Params::default()
+    } else {
+        serde_urlencoded::from_bytes(&body).map_err(bad)?
+    };
+    let mut range = sf_types::TimeRange::ALL;
+    if let Some(start) = form.start.or(url.start) {
+        range.start = parse_timestamp(&start).map_err(bad)?;
+    }
+    if let Some(end) = form.end.or(url.end) {
+        range.end = parse_timestamp(&end).map_err(bad)?;
+    }
+    if range.start > range.end {
+        return Err(bad("empty time range"));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.query
+        .submit(move || {
+            let _ = tx.send(app.storage.tenant_ids(range));
+        })
+        .map_err(busy)?;
+    let tenants = rx.await.map_err(|_| busy(()))?.map_err(internal)?;
+    let body: Vec<_> = tenants
+        .into_iter()
+        .map(|tenant| {
+            serde_json::json!({
+                "account_id": tenant.account,
+                "project_id": tenant.project,
+            })
+        })
+        .collect();
+    Ok(axum::Json(body).into_response())
 }
 
 pub async fn query_stats(

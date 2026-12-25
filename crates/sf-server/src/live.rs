@@ -158,6 +158,10 @@ pub fn field_counts(
                 .or_default() += 1;
         }
         for (name, value) in &row.labels {
+            if row.fields.contains_key(name) {
+                continue;
+            }
+            *names.entry(name.clone()).or_default() += 1;
             *values
                 .entry(name.clone())
                 .or_default()

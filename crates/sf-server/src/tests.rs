@@ -628,6 +628,96 @@ async fn tenants_isolate_ingest_query_facets_export_and_restart() -> Result<()> 
 }
 
 #[tokio::test]
+async fn tenant_ids_lists_existing_tenants_and_rejects_account_header() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec!["app".into()],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        r#"{"_time":1797552000000000001,"app":"cart","_msg":"one"}"#,
+        "1",
+        "0",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    send_tenant(
+        &app,
+        "/insert/jsonline",
+        r#"{"_time":1797552000000000002,"app":"pay","_msg":"two"}"#,
+        "2",
+        "3",
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::get("/select/tenant_ids")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = to_bytes(listed.into_body(), 1 << 20).await.unwrap();
+    let tenants: Vec<Value> = serde_json::from_slice(&body)?;
+    assert_eq!(
+        tenants,
+        vec![
+            json!({"account_id": 1, "project_id": 0}),
+            json!({"account_id": 2, "project_id": 3}),
+        ]
+    );
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::get("/select/tenant_ids")
+                .header("AccountID", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    let grouped = send_tenant(
+        &app,
+        "/select/logsql/hits",
+        "query=*&step=1h&field=app",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(grouped[0]["hits"][0]["fields"]["app"], "cart");
+    let values = send_tenant(
+        &app,
+        "/select/logsql/field_values",
+        "query=*&field=app",
+        "1",
+        "0",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(values[0]["values"][0]["value"], "cart");
+    assert_eq!(values[0]["values"][0]["hits"], 1);
+    drop(app);
+    readers.join();
+    writers.join();
+    Ok(())
+}
+
+#[tokio::test]
 async fn vector_zstd_jsonline_and_elasticsearch_bulk() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (ingest, writers) = Pool::new("ingest", 2)?;

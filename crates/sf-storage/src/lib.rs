@@ -334,6 +334,26 @@ impl Storage {
         self.rotate().map(|_| ())
     }
 
+    /// Tenants that have at least one part overlapping `range`.
+    /// Unflushed rows are rotated first so a just-written tenant is visible.
+    pub fn tenant_ids(&self, range: TimeRange) -> Result<Vec<TenantId>> {
+        self.freeze()?;
+        ensure!(range.start <= range.end, "invalid time range");
+        let days = self.days.read().unwrap();
+        let mut tenants = std::collections::BTreeSet::new();
+        for ((tenant, _), day) in days.iter() {
+            let hit = day
+                .disk
+                .iter()
+                .chain(&day.memory)
+                .any(|part| range.overlaps(part.meta.min_ts, part.meta.max_ts));
+            if hit {
+                tenants.insert(*tenant);
+            }
+        }
+        Ok(tenants.into_iter().collect())
+    }
+
     fn rotate(&self) -> Result<u64> {
         let mut pending = self.frozen.lock().unwrap();
         let (tables, cut) = {

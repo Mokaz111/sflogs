@@ -177,3 +177,67 @@ pub fn count_hits(stream: BatchStream<'_>, step_ns: i64) -> Result<Vec<(i64, u64
     }
     Ok(buckets.into_iter().collect())
 }
+
+fn scalar_text(value: sf_types::ScalarValue) -> String {
+    match value {
+        sf_types::ScalarValue::Missing => String::new(),
+        sf_types::ScalarValue::Null => "null".into(),
+        sf_types::ScalarValue::Utf8(text) => text,
+        sf_types::ScalarValue::Int64(number) => number.to_string(),
+        sf_types::ScalarValue::Float64(number) => number.to_string(),
+        sf_types::ScalarValue::Bool(flag) => flag.to_string(),
+    }
+}
+
+fn row_field(batch: &ColumnBatch, labels: &BatchLabels, row: usize, field: &str) -> String {
+    if field == "_time" {
+        return batch.timestamps[row].to_string();
+    }
+    if field == "_stream" {
+        return labels
+            .get(&batch.stream_ids[row])
+            .map(sf_types::canonical_stream)
+            .unwrap_or_default();
+    }
+    if let Some(value) = labels
+        .get(&batch.stream_ids[row])
+        .and_then(|labels| labels.get(field))
+    {
+        return value.clone();
+    }
+    batch
+        .columns
+        .iter()
+        .find(|column| column.name == field)
+        .map(|column| scalar_text(column.value(row)))
+        .unwrap_or_default()
+}
+
+type FieldHits = Vec<(String, Vec<(i64, u64)>)>;
+
+pub fn count_hits_by_field(
+    stream: BatchStream<'_>,
+    step_ns: i64,
+    field: &str,
+) -> Result<FieldHits> {
+    ensure!(step_ns > 0, "hits step must be positive");
+    ensure!(!field.is_empty(), "hits field must not be empty");
+    let mut groups =
+        std::collections::BTreeMap::<String, std::collections::BTreeMap<i64, u64>>::new();
+    for item in stream {
+        let (batch, labels) = item?;
+        let indices: Vec<usize> = match &batch.selection {
+            Some(selection) => selection.iter().map(|row| *row as usize).collect(),
+            None => (0..batch.num_rows).collect(),
+        };
+        for row in indices {
+            let start = batch.timestamps[row].div_euclid(step_ns) * step_ns;
+            let key = row_field(&batch, &labels, row, field);
+            *groups.entry(key).or_default().entry(start).or_default() += 1;
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(value, buckets)| (value, buckets.into_iter().collect()))
+        .collect())
+}

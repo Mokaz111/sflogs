@@ -506,7 +506,8 @@ LogsQL Query: _time:15m {app="checkout"} level:error "payment declined" | fields
 |---|---|---|
 | `/select` | `GET` | 内嵌 Web UI 静态资源（自动协商 `br` / `gzip` 与长缓存头）。`/ui`、`/select/ui` 仍返回同一页面 |
 | `/select/logsql/query` | `GET/POST` | 执行 LogsQL 查询，流式返回 NDJSON 结果（响应头附带裁剪统计） |
-| `/select/logsql/hits` | `GET/POST` | 返回按时间桶分段的日志命中计数，驱动直方图 |
+| `/select/logsql/hits` | `GET/POST` | 返回按时间桶分段的日志命中计数，驱动直方图。带 `field` 时按该字段分组 |
+| `/select/tenant_ids` | `GET/POST` | 列出指定时间范围内已有日志的租户。必须不带 `AccountID`，或该头为空 |
 | `/select/logsql/stats_query` | `GET/POST` | 执行瞬时 `stats` 聚合查询，返回表格/聚合指标 |
 | `/select/logsql/stats_query_range` | `GET/POST` | 执行时间步进范围聚合查询，驱动折线/柱状图 |
 | `/select/logsql/field_names` | `GET/POST` | 查询当前过滤范围内的全部字段名及基数估计（自动补全 & 侧边栏） |

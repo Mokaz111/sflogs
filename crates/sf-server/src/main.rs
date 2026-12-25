@@ -89,6 +89,10 @@ fn router(app: App) -> Router {
         )
         .route("/select/logsql/query", get(http::query).post(http::query))
         .route("/select/logsql/hits", get(http::hits).post(http::hits))
+        .route(
+            "/select/tenant_ids",
+            get(http::tenant_ids).post(http::tenant_ids),
+        )
         .route("/select/logsql/query_stats", get(http::query_stats))
         .route(
             "/select/logsql/field_names",
