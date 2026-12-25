@@ -123,7 +123,7 @@ async fn exact_roundtrip_before_flush_and_after_restart() -> Result<()> {
             send(
                 &app,
                 "/insert/jsonline",
-                "{}\n{\"a.b\":2}",
+                "{}\n{\"a\":{\"b\":1},\"a.b\":2}",
                 StatusCode::BAD_REQUEST,
             )
             .await;
@@ -848,6 +848,73 @@ async fn field_pruning_preserves_query_results() -> Result<()> {
     assert!(query(&app, r#"fixed:!=500"#).await.is_empty());
     assert!(query(&app, r#"missing:="x""#).await.is_empty());
     assert_eq!(query(&app, r#"host:~"api-[12]""#).await.len(), 3);
+    drop(app);
+    readers.join();
+    writers.join();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dotted_kubernetes_labels_ingest_and_query() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ingest, writers) = Pool::new("ingest", 2)?;
+    let (query_pool, readers) = Pool::new("query", 2)?;
+    let app = router(App {
+        storage: Arc::new(Storage::open(dir.path(), 2)?),
+        stream_fields: vec![],
+        ingest,
+        query: query_pool,
+        next_query: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        stats: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        live: Arc::new(std::sync::Mutex::new(live::LiveHub::default())),
+        metrics: Arc::new(metrics::Metrics::default()),
+    });
+    let bulk = b"{\"index\":{}}\n{\"message\":\"paid\",\"timestamp\":\"0\",\"kubernetes\":{\"pod_name\":\"cart-1\",\"pod_namespace\":\"shop\",\"container_name\":\"api\",\"pod_labels\":{\"app.kubernetes.io/name\":\"cart\"}}}\n";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/insert/elasticsearch/_bulk")
+                .header("SL-Msg-Field", "message")
+                .header("SL-Time-Field", "timestamp")
+                .header(
+                    "SL-Stream-Fields",
+                    "kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name",
+                )
+                .body(Body::from(bulk.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let rows = query(
+        &app,
+        r#""kubernetes.pod_labels.app.kubernetes.io/name":cart"#,
+    )
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["_msg"], "paid");
+    assert_eq!(
+        rows[0]["kubernetes.pod_labels.app.kubernetes.io/name"],
+        "cart"
+    );
+    assert_eq!(query(&app, "kubernetes.*:cart").await.len(), 1);
+
+    let vl = app
+        .clone()
+        .oneshot(
+            Request::post("/insert/jsonline")
+                .header("VL-Msg-Field", "message")
+                .body(Body::from(r#"{"message":"from-vl"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vl.status(), StatusCode::NO_CONTENT);
+    assert_eq!(query(&app, r#"_msg:="from-vl""#).await.len(), 1);
+
     drop(app);
     readers.join();
     writers.join();

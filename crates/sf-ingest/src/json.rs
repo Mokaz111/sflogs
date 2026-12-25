@@ -56,10 +56,6 @@ fn flatten_into(
 ) -> Result<()> {
     for (name, raw) in values {
         ensure!(!name.is_empty(), "empty field name");
-        ensure!(
-            !name.contains('.'),
-            "literal dots in field names are ambiguous"
-        );
         let path = if prefix.is_empty() {
             ensure!(!RESERVED.contains(&name.as_str()), "reserved field {name}");
             name

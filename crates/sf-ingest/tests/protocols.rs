@@ -53,3 +53,30 @@ fn vector_fields_and_elasticsearch_bulk_map_message_and_time() {
     assert_eq!(rows[1].record.timestamp, 1_797_552_000_000_000_002);
     assert!(parse_elasticsearch_bulk(b"{\"delete\":{}}\n{}\n", &[], 0, &map).is_err());
 }
+
+#[test]
+fn dotted_protocol_keys_flatten_like_victorialogs() {
+    let loki = br#"{"streams":[{"stream":{"app.kubernetes.io/name":"cart"},"values":[["1797552000000000001","ok"]]}]}"#;
+    let rows = parse_loki(loki, 0).unwrap();
+    assert_eq!(rows[0].labels["app.kubernetes.io/name"], "cart");
+
+    let otlp = br#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1797552000000000002","body":{"stringValue":"paid"}}]}]}]}"#;
+    let rows = parse_otlp(otlp, &["service.name".into()], 0).unwrap();
+    assert_eq!(rows[0].labels["service.name"], "checkout");
+    assert_eq!(
+        rows[0].record.fields["service.name"],
+        sf_types::ScalarValue::Utf8("checkout".into())
+    );
+
+    let (rows, _) = parse_elasticsearch_bulk(
+        b"{\"index\":{}}\n{\"message\":\"from bulk\",\"kubernetes\":{\"pod_labels\":{\"app.kubernetes.io/name\":\"cart\"}}}\n",
+        &[],
+        0,
+        &FieldMap::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        rows[0].record.fields["kubernetes.pod_labels.app.kubernetes.io/name"],
+        sf_types::ScalarValue::Utf8("cart".into())
+    );
+}
