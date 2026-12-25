@@ -244,7 +244,6 @@ fn malformed_records_reject_whole_batch_with_physical_line_number() {
         br#"{"_overflow_fields":{}}"#,
         br#"{"_msg":"one","_msg":"two"}"#,
         br#"{"a":{"b":1},"a.b":2}"#,
-        br#"{"a.b":2}"#,
         br#"{"x":1,"\u0078":2}"#,
         br#"{"x":[{"a":1,"a":2}]}"#,
     ];
@@ -257,4 +256,33 @@ fn malformed_records_reject_whole_batch_with_physical_line_number() {
     for key in ["", "_time", "_msg", "_stream", "_overflow_fields", "a=b"] {
         assert!(parse_json_lines(b"{}", &[key.into()], 0).is_err());
     }
+}
+
+#[test]
+fn literal_dots_and_slashes_stay_in_flattened_names() {
+    let rows = parse_json_lines(
+        br#"{"log.level":"info","kubernetes":{"pod_name":"cart-1","pod_labels":{"app.kubernetes.io/name":"cart"}}}"#,
+        &["kubernetes.pod_name".into()],
+        1,
+    )
+    .unwrap();
+    assert_eq!(rows[0].record.fields["log.level"], Utf8("info".into()));
+    assert_eq!(
+        rows[0].record.fields["kubernetes.pod_labels.app.kubernetes.io/name"],
+        Utf8("cart".into())
+    );
+    assert_eq!(rows[0].labels["kubernetes.pod_name"], "cart-1");
+    assert!(
+        parse_json_lines(br#"{"a":{"b":1},"a.b":2}"#, &[], 0)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate flattened field name")
+    );
+    let labeled = parse_json_lines(
+        br#"{"app.kubernetes.io/name":"cart"}"#,
+        &["app.kubernetes.io/name".into()],
+        1,
+    )
+    .unwrap();
+    assert_eq!(labeled[0].labels["app.kubernetes.io/name"], "cart");
 }

@@ -62,6 +62,11 @@ enum Expr {
     FieldCmp(String, Cmp, f64),
     FieldRe(String, Pattern),
     FieldAny(String),
+    FieldPrefixEq(String, String),
+    FieldPrefixHas(String, String),
+    FieldPrefixCmp(String, Cmp, f64),
+    FieldPrefixRe(String, Pattern),
+    FieldPrefixAny(String),
 }
 
 impl Query {
@@ -93,7 +98,7 @@ impl Query {
             .pipes
             .iter()
             .any(|pipe| matches!(pipe, Pipe::Fields(_) | Pipe::Stats { .. } | Pipe::Uniq(_)));
-        if !restrict {
+        if !restrict || self.filter.has_field_prefix() {
             return Vec::new();
         }
         let mut names = vec!["_msg".into()];
@@ -178,6 +183,19 @@ impl Expr {
         }
     }
 
+    fn has_field_prefix(&self) -> bool {
+        match self {
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::has_field_prefix),
+            Self::Not(inner) => inner.has_field_prefix(),
+            Self::FieldPrefixEq(_, _)
+            | Self::FieldPrefixHas(_, _)
+            | Self::FieldPrefixCmp(_, _, _)
+            | Self::FieldPrefixRe(_, _)
+            | Self::FieldPrefixAny(_) => true,
+            _ => false,
+        }
+    }
+
     fn matches_stream(&self, labels: &StreamLabels) -> bool {
         match self {
             Self::True | Self::Time(_) | Self::Token(_) | Self::Prefix(_) | Self::Phrase(_) => true,
@@ -192,7 +210,12 @@ impl Expr {
             | Self::FieldHas(_, _)
             | Self::FieldCmp(_, _, _)
             | Self::FieldRe(_, _)
-            | Self::FieldAny(_) => true,
+            | Self::FieldAny(_)
+            | Self::FieldPrefixEq(_, _)
+            | Self::FieldPrefixHas(_, _)
+            | Self::FieldPrefixCmp(_, _, _)
+            | Self::FieldPrefixRe(_, _)
+            | Self::FieldPrefixAny(_) => true,
         }
     }
 
@@ -260,6 +283,25 @@ impl Expr {
                 field_text(batch, row, name).is_some_and(|text| pattern.is_match(&text))
             }
             Self::FieldAny(name) => field_text(batch, row, name).is_some(),
+            Self::FieldPrefixEq(prefix, value) => {
+                prefix_texts(batch, row, prefix).any(|text| text == *value)
+            }
+            Self::FieldPrefixHas(prefix, value) => {
+                prefix_texts(batch, row, prefix).any(|text| text.contains(value))
+            }
+            Self::FieldPrefixCmp(prefix, cmp, bound) => {
+                prefix_numbers(batch, row, prefix).any(|value| match cmp {
+                    Cmp::Ne => value != *bound,
+                    Cmp::Lt => value < *bound,
+                    Cmp::Le => value <= *bound,
+                    Cmp::Gt => value > *bound,
+                    Cmp::Ge => value >= *bound,
+                })
+            }
+            Self::FieldPrefixRe(prefix, pattern) => {
+                prefix_texts(batch, row, prefix).any(|text| pattern.is_match(&text))
+            }
+            Self::FieldPrefixAny(prefix) => prefix_texts(batch, row, prefix).next().is_some(),
         })
     }
 }
@@ -270,6 +312,40 @@ fn message(batch: &ColumnBatch, row: usize) -> Option<&str> {
         .iter()
         .find(|col| col.name == "_msg")
         .and_then(|col| text_at(col, row))
+}
+
+fn prefix_names<'a>(batch: &'a ColumnBatch, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut names = Vec::new();
+    if "_msg".starts_with(prefix) {
+        names.push("_msg");
+    }
+    if "_time".starts_with(prefix) {
+        names.push("_time");
+    }
+    names.extend(
+        batch
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .filter(|name| name.starts_with(prefix) && *name != "_msg" && *name != "_time"),
+    );
+    names.into_iter()
+}
+
+fn prefix_texts<'a>(
+    batch: &'a ColumnBatch,
+    row: usize,
+    prefix: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    prefix_names(batch, prefix).filter_map(move |name| field_text(batch, row, name))
+}
+
+fn prefix_numbers<'a>(
+    batch: &'a ColumnBatch,
+    row: usize,
+    prefix: &'a str,
+) -> impl Iterator<Item = f64> + 'a {
+    prefix_names(batch, prefix).filter_map(move |name| field_number(batch, row, name))
 }
 
 fn field_text(batch: &ColumnBatch, row: usize, name: &str) -> Option<String> {

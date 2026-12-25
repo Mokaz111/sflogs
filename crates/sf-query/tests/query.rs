@@ -264,6 +264,44 @@ fn stream_terms_follow_each_row_of_a_mixed_batch() {
 }
 
 #[test]
+fn quoted_fields_slashes_and_prefixes_parse_and_match() {
+    let query = Query::parse(r#""kubernetes.pod_labels.app.kubernetes.io/name":cart"#, 0).unwrap();
+    let mut data = batch(&[1, 2], text(&["hit", "miss"]));
+    data.columns.push(NamedColumn {
+        name: "kubernetes.pod_labels.app.kubernetes.io/name".into(),
+        presence: None,
+        data: ColumnData::Utf8 {
+            data: b"cartpay".to_vec(),
+            offsets: vec![0, 4, 7],
+            nulls: None,
+        },
+    });
+    query.filter(&mut data).unwrap();
+    assert_eq!(data.selection, Some(vec![0]));
+
+    let prefix = Query::parse("kubernetes.*:cart", 0).unwrap();
+    let mut data = batch(&[1, 2], text(&["hit", "miss"]));
+    data.columns.push(NamedColumn {
+        name: "kubernetes.pod_name".into(),
+        presence: None,
+        data: ColumnData::Constant(ScalarValue::Utf8("cart".into())),
+    });
+    prefix.filter(&mut data).unwrap();
+    assert_eq!(data.selection, None);
+
+    assert!(Query::parse(r#"{app.kubernetes.io/name="cart"}"#, 0).is_ok());
+    assert!(
+        Query::parse(
+            r#"* | fields "kubernetes.pod_labels.app.kubernetes.io/name""#,
+            0
+        )
+        .is_ok()
+    );
+    assert!(Query::parse(r#""log.level":error"#, 0).is_ok());
+    assert!(Query::parse(r#"'log.level':error"#, 0).is_ok());
+}
+
+#[test]
 fn prune_hints_only_use_positive_conjuncts() {
     let query = Query::parse(r#"error host:="api" code:>=500"#, 0).unwrap();
     assert_eq!(

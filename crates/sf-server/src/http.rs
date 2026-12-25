@@ -101,25 +101,45 @@ fn insert_stream_fields(
         .stream_fields
         .as_deref()
         .or(header_text(headers, "_stream_fields")?)
+        .or(header_text(headers, "SL-Stream-Fields")?)
         .or(header_text(headers, "VL-Stream-Fields")?)
         .map(fields)
         .unwrap_or_else(|| app.stream_fields.clone()))
 }
 
 fn insert_map(params: &InsertParams, headers: &HeaderMap) -> Result<FieldMap, Failure> {
-    let pick =
-        |query: &Option<String>, header: &str, alias: &str| -> Result<Vec<String>, Failure> {
-            Ok(query
-                .as_deref()
-                .or(header_text(headers, header)?)
-                .or(header_text(headers, alias)?)
-                .map(fields)
-                .unwrap_or_default())
-        };
+    let pick = |query: &Option<String>,
+                header: &str,
+                sl: &str,
+                vl: &str|
+     -> Result<Vec<String>, Failure> {
+        Ok(query
+            .as_deref()
+            .or(header_text(headers, header)?)
+            .or(header_text(headers, sl)?)
+            .or(header_text(headers, vl)?)
+            .map(fields)
+            .unwrap_or_default())
+    };
     Ok(FieldMap {
-        msg_fields: pick(&params.msg_field, "_msg_field", "VL-Msg-Field")?,
-        time_fields: pick(&params.time_field, "_time_field", "VL-Time-Field")?,
-        ignore_fields: pick(&params.ignore_fields, "ignore_fields", "VL-Ignore-Fields")?,
+        msg_fields: pick(
+            &params.msg_field,
+            "_msg_field",
+            "SL-Msg-Field",
+            "VL-Msg-Field",
+        )?,
+        time_fields: pick(
+            &params.time_field,
+            "_time_field",
+            "SL-Time-Field",
+            "VL-Time-Field",
+        )?,
+        ignore_fields: pick(
+            &params.ignore_fields,
+            "ignore_fields",
+            "SL-Ignore-Fields",
+            "VL-Ignore-Fields",
+        )?,
     })
 }
 

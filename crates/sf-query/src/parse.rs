@@ -139,7 +139,14 @@ impl Expr {
                 }
                 Ok(true)
             }
-            Self::FieldHas(_, _) | Self::FieldRe(_, _) | Self::FieldAny(_) => Ok(true),
+            Self::FieldHas(_, _)
+            | Self::FieldRe(_, _)
+            | Self::FieldAny(_)
+            | Self::FieldPrefixEq(_, _)
+            | Self::FieldPrefixHas(_, _)
+            | Self::FieldPrefixCmp(_, _, _)
+            | Self::FieldPrefixRe(_, _)
+            | Self::FieldPrefixAny(_) => Ok(true),
             Self::Or(_) | Self::Not(_) | Self::Prefix(_) => Ok(false),
         }
     }
@@ -223,8 +230,11 @@ impl<'a> Parser<'a> {
             self.rest = tail;
             return self.stream();
         }
-        if self.rest.starts_with('"') {
-            let phrase = quoted(&mut self.rest)?;
+        if let Some(field) = self.field_filter()? {
+            return Ok(field);
+        }
+        if self.rest.starts_with(['"', '\'', '`']) {
+            let phrase = quoted_text(&mut self.rest)?;
             ensure!(!phrase.is_empty(), "empty phrase");
             ensure!(
                 self.rest.is_empty()
@@ -234,9 +244,6 @@ impl<'a> Parser<'a> {
                 "unexpected query suffix"
             );
             return Ok(Expr::Phrase(phrase));
-        }
-        if let Some(field) = self.field_filter()? {
-            return Ok(field);
         }
         let word = bare(&mut self.rest);
         ensure!(!word.is_empty(), "expected a filter");
@@ -262,7 +269,7 @@ impl<'a> Parser<'a> {
         let mut seen = std::collections::BTreeSet::new();
         loop {
             self.skip();
-            let name = ident(&mut self.rest)?;
+            let name = stream_name(&mut self.rest)?;
             ensure!(seen.insert(name.clone()), "duplicate label: {name}");
             self.skip();
             if let Some(tail) = self.rest.strip_prefix("=~") {
@@ -296,7 +303,7 @@ impl<'a> Parser<'a> {
 
     fn field_filter(&mut self) -> Result<Option<Expr>> {
         let start = self.rest;
-        let Ok(name) = ident(&mut self.rest) else {
+        let Ok((name, prefix)) = field_selector(&mut self.rest) else {
             self.rest = start;
             return Ok(None);
         };
@@ -307,20 +314,39 @@ impl<'a> Parser<'a> {
         self.rest = tail;
         if let Some(rest) = self.rest.strip_prefix(":=") {
             self.rest = rest;
-            return Ok(Some(Expr::FieldEq(name, self.value()?)));
+            let value = self.value()?;
+            return Ok(Some(if prefix {
+                Expr::FieldPrefixEq(name, value)
+            } else {
+                Expr::FieldEq(name, value)
+            }));
         }
         if let Some(rest) = self.rest.strip_prefix('=') {
             self.rest = rest;
-            return Ok(Some(Expr::FieldEq(name, self.value()?)));
+            let value = self.value()?;
+            return Ok(Some(if prefix {
+                Expr::FieldPrefixEq(name, value)
+            } else {
+                Expr::FieldEq(name, value)
+            }));
         }
         if self.rest.starts_with('*') && !self.rest[1..].starts_with(|c: char| c.is_alphanumeric())
         {
             self.rest = &self.rest[1..];
-            return Ok(Some(Expr::FieldAny(name)));
+            return Ok(Some(if prefix {
+                Expr::FieldPrefixAny(name)
+            } else {
+                Expr::FieldAny(name)
+            }));
         }
         if let Some(rest) = self.rest.strip_prefix('~') {
             self.rest = rest;
-            return Ok(Some(Expr::FieldRe(name, Pattern::new(self.value()?)?)));
+            let pattern = Pattern::new(self.value()?)?;
+            return Ok(Some(if prefix {
+                Expr::FieldPrefixRe(name, pattern)
+            } else {
+                Expr::FieldRe(name, pattern)
+            }));
         }
         for (token, cmp) in [
             (">=", Cmp::Ge),
@@ -332,20 +358,26 @@ impl<'a> Parser<'a> {
             if let Some(rest) = self.rest.strip_prefix(token) {
                 self.rest = rest;
                 let value = self.value()?;
-                return Ok(Some(Expr::FieldCmp(
-                    name,
-                    cmp,
-                    value.parse().context("numeric comparison")?,
-                )));
+                let bound = value.parse().context("numeric comparison")?;
+                return Ok(Some(if prefix {
+                    Expr::FieldPrefixCmp(name, cmp, bound)
+                } else {
+                    Expr::FieldCmp(name, cmp, bound)
+                }));
             }
         }
-        Ok(Some(Expr::FieldHas(name, self.value()?)))
+        let value = self.value()?;
+        Ok(Some(if prefix {
+            Expr::FieldPrefixHas(name, value)
+        } else {
+            Expr::FieldHas(name, value)
+        }))
     }
 
     fn value(&mut self) -> Result<String> {
         self.skip();
-        if self.rest.starts_with('"') {
-            quoted(&mut self.rest)
+        if self.rest.starts_with(['"', '\'', '`']) {
+            quoted_text(&mut self.rest)
         } else {
             let word = bare(&mut self.rest);
             ensure!(!word.is_empty(), "expected a value");
@@ -361,16 +393,16 @@ impl<'a> Parser<'a> {
             "fields" => Pipe::Fields(self.names()?),
             "delete" => Pipe::Delete(self.names()?),
             "rename" => {
-                let from = ident(&mut self.rest)?;
+                let from = field_name(&mut self.rest)?;
                 self.skip();
                 ensure!(self.keyword("as"), "expected `as`");
-                Pipe::Rename(from, ident(&mut self.rest)?)
+                Pipe::Rename(from, field_name(&mut self.rest)?)
             }
             "copy" => {
-                let from = ident(&mut self.rest)?;
+                let from = field_name(&mut self.rest)?;
                 self.skip();
                 ensure!(self.keyword("as"), "expected `as`");
-                Pipe::Copy(from, ident(&mut self.rest)?)
+                Pipe::Copy(from, field_name(&mut self.rest)?)
             }
             "filter" => Pipe::Filter(Box::new(Query {
                 range: TimeRange::ALL,
@@ -393,7 +425,7 @@ impl<'a> Parser<'a> {
                 } else {
                     false
                 };
-                let field = ident(&mut self.rest)?;
+                let field = field_name(&mut self.rest)?;
                 self.skip();
                 let desc = if desc {
                     self.rest = self.rest.strip_prefix(')').context("missing `)`")?;
@@ -408,7 +440,7 @@ impl<'a> Parser<'a> {
             "offset" => Pipe::Offset(self.number()?),
             "unpack_json" => {
                 let from = if self.keyword("from") {
-                    ident(&mut self.rest)?
+                    field_name(&mut self.rest)?
                 } else {
                     "_msg".into()
                 };
@@ -418,7 +450,7 @@ impl<'a> Parser<'a> {
                 let pattern = quoted(&mut self.rest)?;
                 self.skip();
                 let from = if self.keyword("from") {
-                    ident(&mut self.rest)?
+                    field_name(&mut self.rest)?
                 } else {
                     "_msg".into()
                 };
@@ -444,7 +476,7 @@ impl<'a> Parser<'a> {
                 ensure!(self.keyword("as"), "expected `as`");
                 Pipe::Math {
                     expr,
-                    dest: ident(&mut self.rest)?,
+                    dest: field_name(&mut self.rest)?,
                 }
             }
             other => bail!("unsupported pipe: {other}"),
@@ -471,13 +503,13 @@ impl<'a> Parser<'a> {
             let arg = if self.rest.starts_with(')') {
                 None
             } else {
-                Some(ident(&mut self.rest)?)
+                Some(field_name(&mut self.rest)?)
             };
             self.skip();
             self.rest = self.rest.strip_prefix(')').context("expected `)`")?;
             self.skip();
             let alias = if self.keyword("as") {
-                ident(&mut self.rest)?
+                field_name(&mut self.rest)?
             } else {
                 name.clone()
             };
@@ -492,14 +524,14 @@ impl<'a> Parser<'a> {
     }
 
     fn names(&mut self) -> Result<Vec<String>> {
-        let mut names = vec![ident(&mut self.rest)?];
+        let mut names = vec![field_name(&mut self.rest)?];
         loop {
             self.skip();
             if !self.rest.starts_with(',') {
                 break;
             }
             self.rest = &self.rest[1..];
-            names.push(ident(&mut self.rest)?);
+            names.push(field_name(&mut self.rest)?);
         }
         Ok(names)
     }
@@ -555,6 +587,52 @@ fn ident(rest: &mut &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
+fn field_name(rest: &mut &str) -> Result<String> {
+    *rest = rest.trim_start();
+    if rest.starts_with(['"', '\'', '`']) {
+        quoted_text(rest)
+    } else {
+        ident(rest)
+    }
+}
+
+fn stream_name(rest: &mut &str) -> Result<String> {
+    *rest = rest.trim_start();
+    if rest.starts_with(['"', '\'', '`']) {
+        return quoted_text(rest);
+    }
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '=' | ',' | '}'))
+        .unwrap_or(rest.len());
+    ensure!(end > 0, "expected a name");
+    let (name, tail) = rest.split_at(end);
+    *rest = tail;
+    Ok(name.to_owned())
+}
+
+fn field_selector(rest: &mut &str) -> Result<(String, bool)> {
+    *rest = rest.trim_start();
+    if rest.starts_with(['"', '\'', '`']) {
+        let name = quoted_text(rest)?;
+        let prefix = rest.starts_with('*');
+        if prefix {
+            *rest = &rest[1..];
+        }
+        ensure!(!name.is_empty(), "expected a name");
+        return Ok((name, prefix));
+    }
+    if let Some(tail) = rest.strip_prefix('*') {
+        *rest = tail;
+        return Ok((String::new(), true));
+    }
+    let name = ident(rest)?;
+    let prefix = rest.starts_with('*');
+    if prefix {
+        *rest = &rest[1..];
+    }
+    Ok((name, prefix))
+}
+
 fn bare<'a>(rest: &mut &'a str) -> &'a str {
     let end = rest
         .find(|c: char| c.is_whitespace() || matches!(c, '|' | ')' | ','))
@@ -573,9 +651,22 @@ fn bare_math(rest: &mut &str) -> String {
 
 fn quoted(rest: &mut &str) -> Result<String> {
     ensure!(rest.starts_with('"'), "expected double-quoted string");
-    let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-    let value = strings.next().context("expected string")??;
-    *rest = &rest[strings.byte_offset()..];
+    quoted_text(rest)
+}
+
+fn quoted_text(rest: &mut &str) -> Result<String> {
+    let quote = rest.chars().next().context("expected quoted string")?;
+    ensure!(matches!(quote, '"' | '\'' | '`'), "expected quoted string");
+    if quote == '"' {
+        let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let value = strings.next().context("expected string")??;
+        *rest = &rest[strings.byte_offset()..];
+        return Ok(value);
+    }
+    let body = &rest[quote.len_utf8()..];
+    let end = body.find(quote).context("unterminated quoted string")?;
+    let value = body[..end].to_owned();
+    *rest = &body[end + quote.len_utf8()..];
     Ok(value)
 }
 

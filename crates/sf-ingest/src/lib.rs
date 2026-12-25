@@ -62,8 +62,8 @@ pub fn parse_timestamp(input: &str) -> Result<i64> {
 /// Parse UTF-8 JSON objects separated by LF or CRLF, ignoring blank lines.
 /// The first error rejects the entire batch and identifies its physical line.
 /// Each input line is limited to 1 MiB excluding the delimiter. Flattened
-/// names together have the same budget. Duplicate JSON keys and literal
-/// dots in path components are errors, even on separate lines.
+/// names together have the same budget. Duplicate JSON keys are errors,
+/// even on separate lines. Literal dots in keys are kept in flattened names.
 ///
 /// Missing `_time` uses `received_ns`; missing `_msg` means `""`. When
 /// supplied, `_msg` must be a string and `_time` a string or integer.
@@ -151,12 +151,11 @@ pub(crate) fn stream_keys(stream_fields: &[String]) -> Result<BTreeSet<&str>> {
     let mut keys = BTreeSet::new();
     for key in stream_fields {
         // canonical_stream quotes label values, but not label names.
+        // Commas and `=` would break `{name="value"}` rendering.
         ensure!(
             !key.is_empty()
                 && !RESERVED.contains(&key.as_str())
-                && key
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-')),
+                && !key.contains([',', '=', '{', '}']),
             "invalid or reserved stream field name"
         );
         keys.insert(key.as_str());
