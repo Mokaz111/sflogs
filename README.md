@@ -113,9 +113,10 @@ sinks:
       _stream_fields: host,container_name
 ```
 - GET/POST `/select/logsql/query`：URL 或表单参数 `query`（默认 `*`）、`start`、`end`、`limit`。支持时间、Stream 等值/正则、词项/短语/前缀、字段过滤，以及 `fields`、`delete`、`rename`、`copy`、`filter`、`sort`、`limit`、`offset`、`unpack_json`、`extract`、`format`、`stats`、`uniq`、`first`/`last`、`math`。无阻塞管道时仍流式返回。
-- GET/POST `/select/logsql/hits`：按 `step`（默认 `1m`）返回命中计数。
+- GET/POST `/select/logsql/hits`：按 `step`（默认 `1m`）返回命中计数。带 `field` 时按该字段分组，返回 `fields`、`timestamps`、`values`、`total`。
+- GET/POST `/select/tenant_ids`：列出指定时间范围内已有日志的租户，响应为 `[{"account_id":0,"project_id":0}]`。必须不带 `AccountID`，或该头为空；带了非空 `AccountID` 返回 400。
 - GET/POST `/select/logsql/field_names`、`field_values`、`streams`、`stats_query`、`stats_query_range`、`tail`、`export`
 - GET `/api/v1/status`、`/metrics`
-- GET `/select`：查询栏、直方图、Facets、Live Tail、Stats、按 Stream 与表格视图。`/select/`、`/ui`、`/select/ui` 仍返回同一页面。
+- GET `/select`：Query / Overview 查询页，含页头租户与时间范围、带坐标的命中直方图、字段侧栏、Group / Table / JSON / Live。`/select/`、`/ui`、`/select/ui` 仍返回同一页面。
 - 写入和查询读取请求头 `AccountID`、`ProjectID`（大小写不敏感）。缺省为 `0`，两个都缺省时租户是 `0:0`。非法值返回 400，不会改写成 `0`。租户 ID 不写入日志字段。进程内没有登录或 RBAC；没有代理时，界面可以改这两个值。数据目录为 `tenants/<AccountID>/<ProjectID>/partitions/YYYYMMDD`。旧的 `partitions/` 在启动时迁到 `0:0`，顶层 `format_version` 升为 `2`。
 - 返回 NDJSON，`_time` 是有符号纳秒整数（请勿用双精度数解析），`_stream` 是排序后的标签串。Missing 省略键，`null`、`""` 分别保留。HTTP 队列满返回 429。

@@ -7,394 +7,1070 @@
   <style>
     :root {
       color-scheme: light;
-      font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
-      --bg: #f9f8f7;
-      --pane: #fefefc;
-      --line: #e6e5e3;
-      --line-strong: #d4d3cf;
-      --text: #2c2c2b;
-      --muted: rgba(44, 44, 43, 0.615);
-      --faint: rgba(44, 44, 43, 0.439);
-      --wash: rgba(43, 28, 0, 0.05);
-      --accent: #1084fe;
-      --accent-soft: rgba(16, 132, 254, 0.14);
+      --header: #2f5fbf;
+      --bg: #eef1f5;
+      --pane: #ffffff;
+      --line: #d7dde6;
+      --line-strong: #c3ccd8;
+      --text: #1c2430;
+      --muted: #5d6b7c;
+      --faint: #8a97a8;
+      --accent: #2f5fbf;
+      --accent-soft: #e8eefb;
+      --ok: #1f8a4c;
+      --warn: #b86e00;
+      --err: #c4372c;
+      --other: #6b7280;
+      --chip: #f3f6fa;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+      font-family: "Segoe UI", "PingFang SC", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
     }
+    * { box-sizing: border-box; }
     [hidden] { display: none !important; }
-    body { margin: 0; background: var(--bg); color: var(--text); }
-    header { padding: 20px 24px 16px; }
-    h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.02em; }
-    .brand { display: flex; align-items: baseline; gap: 10px; margin: 0 0 14px; }
-    .brand span { color: var(--faint); font-size: 13px; }
-    form, .toolbar, .layout { display: flex; gap: 8px; flex-wrap: wrap; }
-    form.composer {
-      align-items: center;
-      padding: 8px;
-      background: var(--pane);
-      border: 1px solid var(--line);
-      border-radius: 22px;
-      box-shadow: 0 2px 6px rgba(15, 13, 10, 0.06), 0 8px 16px rgba(70, 37, 0, 0.04);
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    header.app {
+      display: flex; align-items: center; gap: 18px; min-height: 48px;
+      padding: 0 14px; background: var(--header); color: #fff;
     }
-    input, select, button { font: inherit; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--pane); color: inherit; }
-    form.composer input, form.composer select { border-color: transparent; background: transparent; }
-    form.composer input[name=account], form.composer input[name=project] { background: var(--wash); border-radius: 999px; }
-    input:focus, select:focus, button:focus { outline: 2px solid rgba(16, 132, 254, 0.85); outline-offset: 1px; }
-    button { cursor: pointer; transition: background 160ms cubic-bezier(.2,0,0,1), color 160ms cubic-bezier(.2,0,0,1); }
-    button:hover { background: var(--wash); }
-    button[type=submit] { background: var(--text); border-color: var(--text); color: var(--pane); border-radius: 999px; padding-inline: 16px; }
-    button[type=submit]:hover { background: #40403e; }
-    input[name=query] { flex: 1; min-width: 240px; font-size: 15px; }
-    main { padding: 8px 24px 40px; }
-    #hist, #chart { display: flex; align-items: flex-end; gap: 4px; height: 96px; margin: 14px 0 16px; padding: 14px 14px 12px; background: #ffffff; border: 1px solid #d7e6fb; border-radius: 16px; }
-    #hist span, #chart span { flex: 1 1 0; min-width: 3px; background: linear-gradient(180deg, #4b9bff 0%, #1084fe 100%); min-height: 2px; border-radius: 4px 4px 1px 1px; }
-    #hist.sparse, #chart.sparse { justify-content: flex-start; }
-    #hist.sparse span, #chart.sparse span { flex: 0 0 14px; }
-    .group, aside, #node { border: 1px solid var(--line); border-radius: 16px; margin-bottom: 10px; background: var(--pane); overflow: hidden; }
-    .group h2, aside h2, #node h2 { margin: 0; padding: 10px 12px; font-size: 13px; font-weight: 650; background: transparent; color: var(--text); border-bottom: 1px solid var(--line); }
-    .group .line { padding: 8px 12px; border-top: 1px solid #f0efed; font-family: ui-monospace, "IBM Plex Mono", monospace; font-size: 12.5px; line-height: 1.5; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--pane); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
-    td, th { border-top: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
-    th { color: var(--muted); font-weight: 525; background: #f9f8f7; }
-    .msg { white-space: pre-wrap; }
-    #status { color: var(--text); margin: 4px 0 0; font-size: 15px; }
-    .muted, #diag { color: var(--muted); margin: 4px 0 0; font-size: 13px; }
-    .toolbar { margin: 4px 0 14px; }
-    .toolbar button { border-radius: 999px; background: var(--wash); border-color: transparent; color: var(--text); }
-    .toolbar button:hover { background: rgba(43, 28, 0, 0.09); }
-    aside { width: 240px; padding-bottom: 8px; }
-    aside button { display: block; width: calc(100% - 16px); margin: 4px 8px; text-align: left; background: transparent; border-color: transparent; border-radius: 10px; }
-    aside button:hover { background: var(--wash); }
-    #out { flex: 1; min-width: 280px; }
-    #node pre { margin: 0; padding: 12px; background: #f9f8f7; color: var(--text); font-family: ui-monospace, "IBM Plex Mono", monospace; font-size: 12.5px; }
-    .layout { align-items: flex-start; gap: 12px; }
+    .logo { display: flex; align-items: baseline; gap: 8px; font-weight: 700; letter-spacing: -0.02em; }
+    .logo small { font-weight: 500; opacity: 0.8; font-size: 11px; }
+    nav.tabs { display: flex; gap: 4px; }
+    nav.tabs button {
+      background: transparent; border: 0; color: rgba(255,255,255,0.82);
+      padding: 14px 10px 12px; border-bottom: 2px solid transparent;
+    }
+    nav.tabs button.active { color: #fff; border-bottom-color: #fff; font-weight: 650; }
+    .header-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    .hbtn {
+      background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.18);
+      color: #fff; border-radius: 4px; padding: 5px 9px; font-size: 12.5px;
+    }
+    .hbtn:hover { background: rgba(255,255,255,0.2); }
+    .shell { display: flex; min-height: calc(100vh - 48px); }
+    aside.filters {
+      width: 248px; flex: 0 0 248px; background: var(--pane);
+      border-right: 1px solid var(--line); display: flex; flex-direction: column;
+    }
+    aside.filters.collapsed { display: none; }
+    .side-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 12px 8px; font-size: 13px; font-weight: 650;
+    }
+    .iconbtn { border: 0; background: transparent; color: var(--muted); width: 24px; height: 24px; border-radius: 4px; }
+    .iconbtn:hover { background: var(--chip); }
+    .side-search { padding: 0 10px 8px; }
+    .side-search input {
+      width: 100%; border: 1px solid var(--line); border-radius: 4px;
+      padding: 6px 8px; background: #fbfcfe; font-size: 12.5px;
+    }
+    .field-list { overflow: auto; padding: 0 6px 12px; }
+    .field > button.row {
+      width: 100%; display: flex; justify-content: space-between; gap: 8px;
+      border: 0; background: transparent; padding: 6px 8px; text-align: left; font-size: 12.5px;
+    }
+    .field > button.row:hover, .field.open > button.row { background: var(--accent-soft); }
+    .field .name { font-weight: 600; }
+    .field .hits { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .values { display: none; padding: 0 6px 6px 10px; }
+    .field.open .values { display: block; }
+    .values button {
+      width: 100%; display: flex; justify-content: space-between; border: 0;
+      background: transparent; padding: 4px 8px; font-size: 12px; border-radius: 3px;
+    }
+    .values button:hover { background: var(--chip); }
+    .values button.on { background: #dce7fb; color: var(--accent); }
+    main.work, .overview { flex: 1; min-width: 0; padding: 10px 12px 18px; }
+    .block {
+      background: var(--pane); border: 1px solid var(--line); border-radius: 6px;
+      box-shadow: var(--shadow); margin-bottom: 10px;
+    }
+    .query-top { display: grid; grid-template-columns: 1fr 88px; gap: 10px; padding: 10px 12px 6px; }
+    label.lbl { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    textarea.query {
+      width: 100%; min-height: 42px; resize: vertical; border: 1px solid var(--line-strong);
+      border-radius: 4px; padding: 8px 10px; font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 13px; line-height: 1.45; background: #fbfcfe;
+    }
+    .limit input, .custom input {
+      width: 100%; border: 1px solid var(--line-strong); border-radius: 4px; padding: 8px; background: #fbfcfe;
+    }
+    .query-meta, .status { font-size: 12px; color: var(--muted); padding: 0 12px 6px; }
+    .status.err { color: var(--err); }
+    .query-actions, .chips, .chart-head, .logs-head, .live-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+    }
+    .query-actions { padding: 0 12px 10px; }
+    .chips { padding: 0 12px 10px; }
+    .btn {
+      border: 1px solid var(--line-strong); background: #fff; border-radius: 4px;
+      padding: 5px 10px; font-size: 12.5px;
+    }
+    .btn:hover { background: var(--chip); }
+    .btn.primary { margin-left: auto; background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 650; padding-inline: 14px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft);
+      color: #234a96; border-radius: 999px; padding: 3px 8px; font-size: 12px;
+    }
+    .chip button { border: 0; background: transparent; color: inherit; padding: 0; }
+    .chart-head, .logs-head { padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+    .stat { color: var(--muted); }
+    .stat b { color: var(--text); font-variant-numeric: tabular-nums; }
+    .chart-head select, .logs-head select {
+      border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px; background: #fff; font-size: 12px;
+    }
+    .switch { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+    .chart-wrap { position: relative; padding: 6px 8px 4px; }
+    svg.hist { width: 100%; height: 228px; display: block; }
+    .tooltip {
+      position: absolute; pointer-events: none; background: #1c2430; color: #fff;
+      font-size: 12px; line-height: 1.45; padding: 7px 9px; border-radius: 4px;
+      min-width: 168px; z-index: 3; box-shadow: 0 8px 20px rgba(16,24,40,0.18);
+    }
+    .range-note { padding: 0 12px 8px; font-size: 12px; color: var(--muted); }
+    .view-tabs { display: flex; gap: 2px; }
+    .view-tabs button {
+      border: 0; background: transparent; padding: 6px 10px; color: var(--muted);
+      border-bottom: 2px solid transparent; font-size: 13px;
+    }
+    .view-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 650; }
+    .logs-meta { margin-left: auto; display: flex; gap: 8px; align-items: center; color: var(--muted); }
+    .log {
+      display: grid; grid-template-columns: 18px 210px 58px 1fr; gap: 8px;
+      padding: 6px 12px; border-top: 1px solid #eef2f6; font-size: 12.5px; align-items: start;
+    }
+    .log:hover { background: #f7f9fc; }
+    .log .caret { color: var(--faint); border: 0; background: transparent; padding: 0; }
+    .log time { font-variant-numeric: tabular-nums; color: #334155; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+    .lvl { display: inline-block; min-width: 46px; text-align: center; border-radius: 3px; font-size: 11px; font-weight: 700; padding: 1px 0; }
+    .lvl.INFO { background: #e5f6ec; color: var(--ok); }
+    .lvl.WARN { background: #fff3d6; color: var(--warn); }
+    .lvl.ERROR { background: #fde8e6; color: var(--err); }
+    .lvl.OTHER { background: #eef1f4; color: var(--other); }
+    .msg { font-family: ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+    .detail { grid-column: 1 / -1; background: #f8fafc; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; display: none; }
+    .log.open .detail { display: block; }
+    .kv { display: grid; grid-template-columns: 140px 1fr; gap: 3px 10px; font-size: 12px; }
+    .kv span:nth-child(odd) { color: var(--muted); }
+    .row-actions { margin-top: 6px; display: flex; gap: 8px; }
+    table.grid { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    table.grid th, table.grid td { border-top: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+    table.grid th { color: var(--muted); font-weight: 600; background: #f8fafc; }
+    pre.json { margin: 0; padding: 10px 12px; font-size: 12px; overflow: auto; background: #fbfcfe; }
+    .live-bar { padding: 8px 12px; color: var(--muted); font-size: 12.5px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #22a35a; box-shadow: 0 0 0 3px #d9f5e4; }
+    .totals { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 10px; }
+    .card { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; }
+    .card .k { color: var(--muted); font-size: 12px; }
+    .card .v { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .split { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 10px; }
+    .menu {
+      position: absolute; right: 14px; top: 46px; background: #fff; color: var(--text);
+      border: 1px solid var(--line); border-radius: 6px; min-width: 240px;
+      box-shadow: 0 10px 24px rgba(16,24,40,0.12); z-index: 5; padding: 6px;
+    }
+    .menu button, .menu label, .menu .custom { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 7px 8px; border-radius: 4px; font-size: 12.5px; }
+    .menu button:hover { background: var(--chip); }
+    .popup {
+      position: absolute; background: #fff; border: 1px solid var(--line); border-radius: 4px;
+      box-shadow: var(--shadow); z-index: 4; min-width: 220px; max-height: 220px; overflow: auto;
+    }
+    .popup button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; font-size: 12.5px; }
+    .popup button:hover { background: var(--chip); }
+    .mobile-only { display: none; }
+    @media (max-width: 900px) {
+      header.app { flex-wrap: wrap; padding: 8px 10px; gap: 8px; }
+      .header-right { width: 100%; margin-left: 0; flex-wrap: wrap; }
+      .shell { display: block; }
+      aside.filters { width: 100%; flex-basis: auto; border-right: 0; border-bottom: 1px solid var(--line); max-height: 180px; }
+      .query-top { grid-template-columns: 1fr; }
+      .btn.primary { margin-left: 0; }
+      .log { grid-template-columns: 18px minmax(0, 1fr); }
+      .log time, .log .lvl, .log .msg { grid-column: 2; }
+      .totals, .split { grid-template-columns: 1fr; }
+      .mobile-only { display: inline-flex; }
+      .logs-meta { margin-left: 0; width: 100%; }
+      svg.hist { height: 200px; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <h1>sflogs</h1>
-      <span>日志查询</span>
+  <header class="app">
+    <div class="logo">sflogs <small>查询</small></div>
+    <nav class="tabs">
+      <button class="active" data-page="query">Query</button>
+      <button data-page="overview">Overview</button>
+    </nav>
+    <div class="header-right">
+      <button class="hbtn" id="tenantBtn">租户 0:0 ▾</button>
+      <button class="hbtn" id="timeBtn">最近 15 分钟 ▾</button>
+      <button class="hbtn" id="tzBtn">UTC+08:00 ▾</button>
+      <button class="hbtn mobile-only" id="toggleSide">字段</button>
     </div>
-    <form id="q" class="composer">
-      <input name="account" value="0" inputmode="numeric" aria-label="AccountID" title="AccountID" style="width:5.5em">
-      <input name="project" value="0" inputmode="numeric" aria-label="ProjectID" title="ProjectID" style="width:5.5em">
-      <input name="query" value="*" aria-label="LogsQL">
-      <select name="range" aria-label="时间范围">
-        <option value="5m">5m</option>
-        <option value="15m" selected>15m</option>
-        <option value="1h">1h</option>
-        <option value="6h">6h</option>
-        <option value="24h">24h</option>
-        <option value="7d">7d</option>
-        <option value="all">全部</option>
-      </select>
-      <button type="submit">查询</button>
-      <button type="button" id="tail">Live Tail</button>
-      <button type="button" id="stop" hidden>停止 Tail</button>
-    </form>
+    <div class="menu" id="tenantMenu" hidden></div>
+    <div class="menu" id="timeMenu" hidden>
+      <button data-range="5m">最近 5 分钟</button>
+      <button data-range="15m">最近 15 分钟</button>
+      <button data-range="1h">最近 1 小时</button>
+      <button data-range="6h">最近 6 小时</button>
+      <button data-range="24h">最近 24 小时</button>
+      <button data-range="7d">最近 7 天</button>
+      <button data-range="all">全部</button>
+      <div class="custom">
+        <label class="lbl">自定义起止（RFC3339 或纳秒）</label>
+        <input id="customStart" placeholder="start">
+        <input id="customEnd" placeholder="end" style="margin-top:6px">
+        <button class="btn" id="applyCustom" type="button" style="margin-top:6px">应用自定义</button>
+      </div>
+    </div>
+    <div class="menu" id="tzMenu" hidden>
+      <button data-tz="0">UTC+00:00</button>
+      <button data-tz="8">UTC+08:00</button>
+      <button data-tz="local">浏览器本地时区</button>
+    </div>
   </header>
-  <main>
-    <div id="status">输入查询后执行。</div>
-    <div id="diag" class="muted"></div>
-    <div id="hist" aria-label="命中直方图"></div>
-    <div id="chart" aria-label="Stats 图" hidden></div>
-    <div class="toolbar">
-      <button type="button" data-view="stream">按 Stream</button>
-      <button type="button" data-view="table">表格</button>
-      <button type="button" data-view="stats">Stats</button>
-      <button type="button" id="export-jsonl">导出 JSONL</button>
-      <button type="button" id="export-csv">导出 CSV</button>
-      <button type="button" id="export-parquet">导出 Parquet</button>
-      <button type="button" id="show-status">节点状态</button>
+
+  <div class="shell" id="queryPage">
+    <aside class="filters" id="sidebar">
+      <div class="side-head">
+        <span>Stream fields</span>
+        <button class="iconbtn" id="hideSide" title="收起">×</button>
+      </div>
+      <div class="side-search"><input id="fieldSearch" placeholder="搜索字段或值"></div>
+      <div class="field-list" id="fields"></div>
+    </aside>
+    <main class="work">
+      <section class="block">
+        <div class="query-top">
+          <div style="position:relative">
+            <label class="lbl" id="queryMeta">Query</label>
+            <textarea class="query" id="query">*</textarea>
+            <div class="popup" id="complete" hidden></div>
+          </div>
+          <div class="limit">
+            <label class="lbl">Limit</label>
+            <input id="limit" value="50">
+          </div>
+        </div>
+        <div class="query-meta">LogsQL · Enter 执行 · Shift+Enter 换行 · 当前租户 <span id="tenantLabel">0:0</span> · <span id="rangeLabel">最近 15 分钟</span></div>
+        <div class="status" id="status">输入查询后执行。</div>
+        <div class="chips" id="chips"></div>
+        <div class="query-actions">
+          <button class="btn" id="showSide">显示字段</button>
+          <button class="btn" id="examplesBtn">Query examples</button>
+          <button class="btn" id="historyBtn">History</button>
+          <button class="btn primary" id="runBtn">Execute</button>
+        </div>
+        <div class="popup" id="examples" hidden></div>
+        <div class="popup" id="history" hidden></div>
+      </section>
+
+      <section class="block" id="chartBlock">
+        <div class="chart-head">
+          <span class="stat">Hits query · <b id="hitsMs">–</b></span>
+          <span class="stat">Total: <b id="totalHits">0</b></span>
+          <label>Interval <select id="interval"></select></label>
+          <label>Group by <select id="groupBy"><option value="">none</option></select></label>
+          <label class="switch"><input type="checkbox" id="cumulative"> Cumulative</label>
+          <label class="switch"><input type="checkbox" id="statsView"> Stats view</label>
+        </div>
+        <div class="chart-wrap" id="chartWrap">
+          <svg class="hist" id="hist" viewBox="0 0 980 228" role="img" aria-label="命中直方图"></svg>
+          <div class="tooltip" id="tip" hidden></div>
+        </div>
+        <div class="range-note" id="rangeNote">拖选或点击柱可缩小时间范围。</div>
+      </section>
+
+      <section class="block">
+        <div class="logs-head">
+          <div class="view-tabs" id="viewTabs">
+            <button class="active" data-view="group">Group</button>
+            <button data-view="table">Table</button>
+            <button data-view="json">JSON</button>
+            <button data-view="live">Live</button>
+          </div>
+          <div class="logs-meta">
+            <span id="logCount">Total logs returned: 0</span>
+            <button class="btn" id="downloadBtn">Download</button>
+          </div>
+        </div>
+        <div id="liveBar" class="live-bar" hidden>
+          <span class="dot"></span> Live tailing · 已接收 <span id="liveCount">0</span> 行
+          <button class="btn" id="pauseLive">Pause</button>
+          <button class="btn" id="clearLive">Clear</button>
+        </div>
+        <div id="logList"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="overview" id="overviewPage" hidden>
+    <div class="status" id="overviewStatus"></div>
+    <div class="totals">
+      <div class="card"><div class="k">Total logs</div><div class="v" id="ovTotal">0</div></div>
+      <div class="card"><div class="k">Logs/sec (avg)</div><div class="v" id="ovRate">0</div></div>
+      <div class="card"><div class="k">Unique log streams</div><div class="v" id="ovStreams">0</div></div>
     </div>
-    <div class="layout">
-      <aside>
-        <h2>字段</h2>
-        <div id="fields"></div>
-        <h2>Stream</h2>
-        <div id="streams"></div>
-      </aside>
-      <div id="out"></div>
+    <section class="block">
+      <div class="chart-head">
+        <span class="stat">Hits query · Overview</span>
+        <span class="stat">Total: <b id="ovHits">0</b></span>
+      </div>
+      <div class="chart-wrap"><svg class="hist" id="histOverview" viewBox="0 0 980 228"></svg></div>
+    </section>
+    <div class="split">
+      <section class="block">
+        <div class="logs-head"><b>Field names</b></div>
+        <table class="grid"><thead><tr><th>Field name</th><th>Hits</th><th>Coverage %</th></tr></thead><tbody id="ovFields"></tbody></table>
+      </section>
+      <section class="block">
+        <div class="logs-head"><b>Field values</b> <select id="ovField"></select></div>
+        <table class="grid"><thead><tr><th>Value</th><th>Hits</th></tr></thead><tbody id="ovValues"></tbody></table>
+      </section>
     </div>
-    <section id="node" hidden></section>
-  </main>
+  </div>
+
   <script>
-    const form = document.getElementById("q");
-    const out = document.getElementById("out");
-    const hist = document.getElementById("hist");
-    const chart = document.getElementById("chart");
-    const status = document.getElementById("status");
-    const diag = document.getElementById("diag");
-    let rows = [];
-    let view = "stream";
-    let tailAbort = null;
+    const RANGE_LABEL = { "5m": "最近 5 分钟", "15m": "最近 15 分钟", "1h": "最近 1 小时", "6h": "最近 6 小时", "24h": "最近 24 小时", "7d": "最近 7 天", all: "全部", custom: "自定义" };
+    const RANGE_MS = { "5m": 5*60e3, "15m": 15*60e3, "1h": 3600e3, "6h": 6*3600e3, "24h": 24*3600e3, "7d": 7*24*3600e3 };
+    const EXAMPLES = ['*', 'error', '{app="checkout"}', '_time:15m error', '* | stats by (app) count() hits'];
+    const state = {
+      page: "query", view: "group", tenant: { account: "0", project: "0" },
+      range: "15m", customStart: "", customEnd: "", tz: 8,
+      filters: [], rows: [], hits: [], groups: [], fieldNames: [],
+      selected: null, abort: null, tailAbort: null, livePaused: false, liveRows: [],
+      intervalManual: false, queryBounds: null
+    };
 
-    function timeText(line) {
-      const match = line.match(/"_time":(-?\d+)/);
-      return match ? match[1] : "";
+    const $ = (id) => document.getElementById(id);
+    const tenantKey = () => state.tenant.account + ":" + state.tenant.project;
+    function headers() { return { AccountID: state.tenant.account, ProjectID: state.tenant.project }; }
+    function form(extra) { return new URLSearchParams(extra); }
+
+    function nowNs() { return BigInt(Date.now()) * 1000000n; }
+    function toNs(value) {
+      if (!value) return null;
+      const text = String(value).trim();
+      if (/^-?\d+$/.test(text)) {
+        const n = BigInt(text);
+        const abs = n < 0n ? -n : n;
+        if (abs < 10000000000000n) return n * 1000000n;
+        if (abs < 10000000000000000n) return n * 1000n;
+        return n;
+      }
+      const ms = Date.parse(text);
+      if (Number.isNaN(ms)) return null;
+      return BigInt(ms) * 1000000n;
     }
-
+    function rangeBounds() {
+      if (state.range === "all") return { start: null, end: null, seconds: 0 };
+      if (state.range === "custom") {
+        const start = toNs(state.customStart);
+        const end = toNs(state.customEnd);
+        const seconds = start != null && end != null && end > start ? Number(end - start) / 1e9 : 0;
+        return {
+          start: start != null ? String(start) : (state.customStart || null),
+          end: end != null ? String(end) : (state.customEnd || null),
+          seconds
+        };
+      }
+      const end = Date.now();
+      const start = end - RANGE_MS[state.range];
+      return { start: String(BigInt(start) * 1000000n), end: String(BigInt(end) * 1000000n), seconds: RANGE_MS[state.range] / 1000 };
+    }
+    function withRange(params) {
+      const bounds = state.queryBounds || rangeBounds();
+      if (bounds.start) params.set("start", bounds.start);
+      if (bounds.end) params.set("end", bounds.end);
+      return params;
+    }
+    function quoteFilter(field, value) {
+      return field + ":=" + JSON.stringify(value);
+    }
+    function effectiveQuery() {
+      let query = $("query").value.trim() || "*";
+      for (const filter of state.filters) {
+        const clause = quoteFilter(filter.field, filter.value);
+        if (!query.includes(clause)) query = clause + " " + query;
+      }
+      return query;
+    }
     function parseRows(text) {
       return text.split("\n").filter(Boolean).map((line) => {
         const row = JSON.parse(line);
-        row._time_text = timeText(line);
+        const match = line.match(/"_time":"?(-?\d+)"?/);
+        row._time_text = match ? match[1] : "";
         return row;
       });
     }
-
-    function tenantHeaders() {
-      return {
-        AccountID: form.account.value.trim() || "0",
-        ProjectID: form.project.value.trim() || "0",
-      };
+    function fieldText(row, name) {
+      if (name === "_time") return formatTime(row._time_text || "");
+      if (name === "_stream") return row._stream || "";
+      const value = row[name];
+      if (value == null) return "";
+      return String(value);
     }
-
-    function fullQuery() {
-      const query = form.query.value.trim() || "*";
-      const range = form.range.value;
-      return range === "all" || query.includes("_time:") ? query : "_time:" + range + " " + query;
+    function levelOf(row) {
+      const raw = String(row.level || row.severity || "").toUpperCase();
+      if (raw.includes("ERR") || raw === "FATAL") return "ERROR";
+      if (raw.includes("WARN")) return "WARN";
+      if (raw.includes("INFO") || raw === "DEBUG") return "INFO";
+      const msg = String(row._msg || "").toLowerCase();
+      if (/\berror\b|\bfail/.test(msg)) return "ERROR";
+      if (/\bwarn/.test(msg)) return "WARN";
+      return raw || "OTHER";
     }
-
-    function drawHist(el, hits, key) {
-      el.replaceChildren();
-      el.classList.toggle("sparse", hits.length > 0 && hits.length < 10);
-      const max = Math.max(1, ...hits.map((h) => h[key] || h.count || 0));
-      for (const hit of hits) {
-        const bar = document.createElement("span");
-        const value = hit[key] || hit.count || 0;
-        bar.style.height = Math.max(2, Math.round(value / max * 72)) + "px";
-        bar.title = value + " @ " + (hit.start || hit._time_text || "");
-        el.append(bar);
-      }
-    }
-
-    function draw() {
-      out.replaceChildren();
-      if (view === "stats") {
-        const table = document.createElement("table");
-        table.innerHTML = "<thead><tr><th>_time</th><th>字段</th></tr></thead>";
-        const body = document.createElement("tbody");
-        for (const row of rows) {
-          const tr = document.createElement("tr");
-          const copy = Object.assign({}, row);
-          delete copy._time_text;
-          copy._time = row._time_text;
-          tr.innerHTML = "<td></td><td class='msg'></td>";
-          tr.children[0].textContent = row._time_text;
-          tr.children[1].textContent = JSON.stringify(copy);
-          body.append(tr);
-        }
-        table.append(body);
-        out.append(table);
-        return;
-      }
-      if (view === "table") {
-        const table = document.createElement("table");
-        table.innerHTML = "<thead><tr><th>_time</th><th>_stream</th><th>_msg</th></tr></thead>";
-        const body = document.createElement("tbody");
-        for (const row of rows) {
-          const tr = document.createElement("tr");
-          tr.innerHTML = "<td></td><td></td><td class='msg'></td>";
-          tr.children[0].textContent = row._time_text;
-          tr.children[1].textContent = row._stream || "";
-          tr.children[2].textContent = row._msg || "";
-          body.append(tr);
-        }
-        table.append(body);
-        out.append(table);
-        return;
-      }
-      const groups = new Map();
-      for (const row of rows) {
-        const key = row._stream || "";
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(row);
-      }
-      for (const [stream, items] of groups) {
-        const box = document.createElement("section");
-        box.className = "group";
-        const title = document.createElement("h2");
-        title.textContent = stream + " · " + items.length;
-        box.append(title);
-        for (const row of items) {
-          const line = document.createElement("div");
-          line.className = "line";
-          line.textContent = row._time_text + "  " + (row._msg || "");
-          box.append(line);
-        }
-        out.append(box);
+    function formatTime(nsText) {
+      if (!nsText) return "";
+      try {
+        const ns = toNs(nsText);
+        if (ns == null) return "";
+        const ms = Number(ns / 1000000n);
+        const frac = String(ns % 1000000000n).padStart(9, "0");
+        const date = new Date(ms);
+        const offset = state.tz === "local" ? -date.getTimezoneOffset() / 60 : Number(state.tz);
+        const shifted = new Date(date.getTime() + offset * 3600e3);
+        const iso = shifted.toISOString();
+        return iso.slice(0, 10) + " " + iso.slice(11, 19) + "." + frac;
+      } catch (error) {
+        return "";
       }
     }
+    function formatTick(nsText) {
+      const text = formatTime(nsText);
+      return text.length >= 19 ? text.slice(11, 19) : text;
+    }
+    function rangeSeconds() {
+      const bounds = state.queryBounds || rangeBounds();
+      if (bounds.seconds) return bounds.seconds;
+      if (bounds.start && bounds.end) {
+        const start = toNs(bounds.start);
+        const end = toNs(bounds.end);
+        if (start != null && end != null && end > start) return Number(end - start) / 1e9;
+      }
+      return 900;
+    }
+    function autoStep() {
+      const seconds = rangeSeconds();
+      if (seconds <= 30) return "1s";
+      if (seconds <= 120) return "5s";
+      if (seconds <= 900) return "15s";
+      if (seconds <= 3600) return "30s";
+      if (seconds <= 21600) return "2m";
+      if (seconds <= 86400) return "10m";
+      return "1h";
+    }
+    function stepForRange() {
+      if (state.intervalManual && $("interval").value) return $("interval").value;
+      const step = autoStep();
+      if ([...$("interval").options].some((option) => option.value === step)) $("interval").value = step;
+      return step;
+    }
+    function stepNs(step) {
+      const m = String(step).match(/^(\d+)(s|m|h)$/);
+      if (!m) return 60n * 1000000000n;
+      const n = BigInt(m[1]);
+      return m[2] === "s" ? n * 1000000000n : m[2] === "m" ? n * 60n * 1000000000n : n * 3600n * 1000000000n;
+    }
+    function fillBuckets(hits, step) {
+      const bounds = state.queryBounds || rangeBounds();
+      if (!bounds.start || !bounds.end) return hits.map((h) => ({ start: String(h.start), count: Number(h.count || 0) }));
+      const stepv = stepNs(step);
+      const start = BigInt(bounds.start);
+      const end = BigInt(bounds.end);
+      const map = new Map(hits.map((h) => [String(toNs(h.start) ?? h.start), Number(h.count || 0)]));
+      const out = [];
+      for (let t = (start / stepv) * stepv; t < end; t += stepv) out.push({ start: String(t), count: map.get(String(t)) || 0 });
+      return out.length ? out : hits;
+    }
 
-    async function loadFacets(full) {
-      const body = new URLSearchParams({ query: full });
-      const [names, streams] = await Promise.all([
-        fetch("/select/logsql/field_names", { method: "POST", headers: tenantHeaders(), body }),
-        fetch("/select/logsql/streams", { method: "POST", headers: tenantHeaders(), body }),
-      ]);
-      const nameJson = names.ok ? await names.json() : { values: [] };
-      const streamJson = streams.ok ? await streams.json() : { values: [] };
-      const fields = document.getElementById("fields");
-      const streamBox = document.getElementById("streams");
-      fields.replaceChildren();
-      streamBox.replaceChildren();
-      for (const item of (nameJson.values || []).slice(0, 12)) {
+    async function api(path, params, extraHeaders) {
+      const response = await fetch(path, { method: "POST", headers: Object.assign({}, headers(), extraHeaders || {}), body: withRange(form(params)), signal: state.abort && state.abort.signal });
+      if (!response.ok) throw new Error(await response.text());
+      return response;
+    }
+
+    async function loadTenants() {
+      const bounds = rangeBounds();
+      const params = new URLSearchParams();
+      if (bounds.start) params.set("start", bounds.start);
+      if (bounds.end) params.set("end", bounds.end);
+      const response = await fetch("/select/tenant_ids?" + params.toString());
+      const list = response.ok ? await response.json() : [];
+      const menu = $("tenantMenu");
+      menu.replaceChildren();
+      const items = list.length ? list : [{ account_id: 0, project_id: 0 }];
+      if (!items.some((item) => String(item.account_id) === state.tenant.account && String(item.project_id) === state.tenant.project)) {
+        items.unshift({ account_id: Number(state.tenant.account), project_id: Number(state.tenant.project) });
+      }
+      for (const item of items) {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = item.name + " · " + item.hits;
-        button.onclick = async () => {
-          const values = await fetch("/select/logsql/field_values", {
-            method: "POST",
-            headers: tenantHeaders(),
-            body: new URLSearchParams({ query: full, field: item.name, limit: "8" }),
-          });
-          const json = values.ok ? await values.json() : { values: [] };
-          status.textContent = item.name + ": " + (json.values || []).map((v) => v.value + "×" + v.hits).join(", ");
+        button.dataset.account = item.account_id;
+        button.dataset.project = item.project_id;
+        button.textContent = item.account_id + ":" + item.project_id;
+        menu.append(button);
+      }
+    }
+
+    function renderChips() {
+      const chips = $("chips");
+      chips.replaceChildren();
+      for (const filter of state.filters) {
+        const el = document.createElement("span");
+        el.className = "chip";
+        el.innerHTML = quoteFilter(filter.field, filter.value) + " <button type='button'>×</button>";
+        el.querySelector("button").onclick = () => {
+          state.filters = state.filters.filter((item) => !(item.field === filter.field && item.value === filter.value));
+          run();
         };
-        fields.append(button);
+        chips.append(el);
       }
-      for (const item of (streamJson.values || []).slice(0, 12)) {
+    }
+
+    async function loadFields() {
+      const query = effectiveQuery();
+      const names = await (await api("/select/logsql/field_names", { query })).json();
+      state.fieldNames = names.values || [];
+      const group = $("groupBy");
+      const current = group.value;
+      group.innerHTML = "<option value=''>none</option>" + state.fieldNames.map((item) => "<option>" + item.name + "</option>").join("");
+      group.value = current;
+      await renderFields($("fieldSearch").value);
+    }
+
+    async function renderFields(needle) {
+      const box = $("fields");
+      box.replaceChildren();
+      const q = (needle || "").toLowerCase();
+      for (const item of state.fieldNames) {
+        if (q && !item.name.toLowerCase().includes(q)) continue;
+        const wrap = document.createElement("div");
+        wrap.className = "field" + (q ? " open" : "");
+        wrap.innerHTML = "<button class='row' type='button'><span class='name'></span><span class='hits'></span></button><div class='values'></div>";
+        wrap.querySelector(".name").textContent = item.name;
+        wrap.querySelector(".hits").textContent = item.hits;
+        wrap.querySelector(".row").onclick = async () => {
+          wrap.classList.toggle("open");
+          if (wrap.classList.contains("open")) await fillValues(wrap, item.name);
+        };
+        box.append(wrap);
+      }
+    }
+
+    async function fillValues(wrap, field) {
+      const json = await (await api("/select/logsql/field_values", { query: effectiveQuery(), field, limit: "20" })).json();
+      const list = wrap.querySelector(".values");
+      list.replaceChildren();
+      for (const item of json.values || []) {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = item.stream + " · " + item.hits;
-        button.onclick = () => { form.query.value = item.stream; run(); };
-        streamBox.append(button);
+        if (state.filters.some((f) => f.field === field && f.value === item.value)) button.classList.add("on");
+        button.innerHTML = "<span></span><span></span>";
+        button.children[0].textContent = item.value;
+        button.children[1].textContent = item.hits;
+        button.onclick = (event) => {
+          event.stopPropagation();
+          const idx = state.filters.findIndex((f) => f.field === field && f.value === item.value);
+          if (idx >= 0) state.filters.splice(idx, 1);
+          else state.filters.push({ field, value: item.value });
+          run();
+        };
+        list.append(button);
       }
+    }
+
+    function seriesFromHits() {
+      let data = state.hits.map((h) => h.count);
+      if ($("cumulative").checked) {
+        let sum = 0;
+        data = data.map((n) => (sum += n));
+      }
+      if (state.groups.length) {
+        return state.groups.map((group) => {
+          const map = new Map(group.points.map((p) => [p.start, p.count]));
+          let values = state.hits.map((h) => map.get(h.start) || 0);
+          if ($("cumulative").checked) {
+            let sum = 0;
+            values = values.map((n) => (sum += n));
+          }
+          return values;
+        });
+      }
+      return [data];
+    }
+
+    function drawChart(svg, dataSeries, interactive) {
+      const w = 980, h = 228;
+      const pad = { l: 46, r: 12, t: 12, b: 36 };
+      const innerW = w - pad.l - pad.r, innerH = h - pad.t - pad.b;
+      const n = Math.max(1, dataSeries[0].length);
+      const totals = dataSeries[0].map((_, i) => dataSeries.reduce((s, row) => s + (row[i] || 0), 0));
+      const max = Math.max(1, ...totals);
+      const nice = Math.ceil(max / 4) * 4;
+      const colors = ["#7f93ad", "#d08a2a", "#c4372c", "#2f5fbf", "#1f8a4c"];
+      const gap = 1.4, bw = innerW / n;
+      let html = "";
+      for (let g = 0; g <= 4; g++) {
+        const y = pad.t + innerH - (innerH * g) / 4;
+        html += `<line x1="${pad.l}" y1="${y}" x2="${w - pad.r}" y2="${y}" stroke="#e6ebf1"/>`;
+        html += `<text x="${pad.l - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#5d6b7c">${Math.round((nice * g) / 4)}</text>`;
+      }
+      html += `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${pad.t + innerH}" stroke="#c3ccd8"/>`;
+      html += `<line x1="${pad.l}" y1="${pad.t + innerH}" x2="${w - pad.r}" y2="${pad.t + innerH}" stroke="#c3ccd8"/>`;
+      if (interactive && state.selected) {
+        const x1 = pad.l + state.selected.from * bw;
+        const x2 = pad.l + (state.selected.to + 1) * bw;
+        html += `<rect x="${x1}" y="${pad.t}" width="${Math.max(2, x2 - x1)}" height="${innerH}" fill="rgba(47,95,191,0.10)"/>`;
+      }
+      for (let i = 0; i < n; i++) {
+        let yBase = pad.t + innerH;
+        for (let s = 0; s < dataSeries.length; s++) {
+          const val = dataSeries[s][i] || 0;
+          const bh = (val / nice) * innerH;
+          const x = pad.l + i * bw + gap / 2;
+          const inSel = interactive && state.selected && i >= state.selected.from && i <= state.selected.to;
+          html += `<rect class="bar" data-i="${i}" x="${x}" y="${yBase - bh}" width="${Math.max(1.5, bw - gap)}" height="${Math.max(bh, val ? 0.8 : 0)}" fill="${inSel ? "#2f5fbf" : colors[s % colors.length]}"></rect>`;
+          yBase -= bh;
+        }
+      }
+      const ticks = state.hits;
+      const every = Math.max(1, Math.floor(n / 8));
+      for (let i = 0; i < ticks.length; i += every) {
+        const x = pad.l + i * bw + bw / 2;
+        html += `<text x="${x}" y="${h - 16}" text-anchor="middle" font-size="11" fill="#5d6b7c">${formatTick(ticks[i].start)}</text>`;
+      }
+      svg.innerHTML = html;
+      if (!interactive) return;
+      svg.querySelectorAll(".bar").forEach((bar) => {
+        bar.addEventListener("mousemove", (ev) => showTip(Number(bar.dataset.i), ev));
+        bar.addEventListener("mouseleave", () => { $("tip").hidden = true; });
+        bar.addEventListener("click", () => selectBar(Number(bar.dataset.i)));
+      });
+    }
+
+    function showTip(i, ev) {
+      const hit = state.hits[i];
+      if (!hit) return;
+      const next = state.hits[i + 1] ? state.hits[i + 1].start : String(BigInt(hit.start) + stepNs(stepForRange()));
+      const tip = $("tip");
+      const wrap = $("chartWrap").getBoundingClientRect();
+      tip.hidden = false;
+      tip.innerHTML = "<b>" + formatTick(hit.start) + " – " + formatTick(next) + "</b><br>hits: " + hit.count + "<br>interval: " + stepForRange() + "<br>" + formatTime(hit.start).slice(0, 10);
+      tip.style.left = Math.min(ev.clientX - wrap.left + 12, wrap.width - 190) + "px";
+      tip.style.top = Math.max(8, ev.clientY - wrap.top - 58) + "px";
+    }
+
+    function selectBar(i) {
+      const hit = state.hits[i];
+      if (!hit) return;
+      const next = state.hits[i + 1] ? state.hits[i + 1].start : String(BigInt(hit.start) + stepNs(stepForRange()));
+      state.range = "custom";
+      state.customStart = hit.start;
+      state.customEnd = next;
+      state.selected = { from: 0, to: 0 };
+      state.intervalManual = false;
+      $("rangeLabel").textContent = "自定义";
+      $("timeBtn").textContent = "自定义 ▾";
+      $("rangeNote").textContent = "已选中 " + formatTime(hit.start) + " – " + formatTime(next) + "，正在按该区间查询。";
+      $("tip").hidden = true;
+      run();
+    }
+
+    function renderLogs() {
+      const root = $("logList");
+      $("liveBar").hidden = state.view !== "live";
+      const rows = state.view === "live" ? state.liveRows : state.rows;
+      $("logCount").textContent = "Total logs returned: " + rows.length;
+      if (state.view === "table" || ($("statsView").checked && state.view !== "live")) {
+        const keys = ["_time", "_stream", "_msg"].concat(Object.keys(rows[0] || {}).filter((k) => !["_time", "_time_text", "_stream", "_msg"].includes(k)).slice(0, 6));
+        root.innerHTML = "<table class='grid'><thead><tr>" + keys.map((k) => "<th>" + k + "</th>").join("") + "</tr></thead><tbody>" +
+          rows.map((row) => "<tr>" + keys.map((k) => "<td class='msg'></td>").join("") + "</tr>").join("") + "</tbody></table>";
+        [...root.querySelectorAll("tbody tr")].forEach((tr, idx) => {
+          keys.forEach((k, col) => { tr.children[col].textContent = k === "_time" ? formatTime(rows[idx]._time_text) : fieldText(rows[idx], k); });
+        });
+        return;
+      }
+      if (state.view === "json") {
+        root.innerHTML = "<pre class='json'></pre>";
+        root.firstChild.textContent = rows.map((row) => JSON.stringify(Object.assign({}, row, { _time: formatTime(row._time_text) }))).join("\n");
+        return;
+      }
+      root.replaceChildren();
+      rows.forEach((row, idx) => {
+        const article = document.createElement("article");
+        article.className = "log" + (idx === 0 ? " open" : "");
+        const level = levelOf(row);
+        article.innerHTML = "<button class='caret' type='button'>" + (idx === 0 ? "▾" : "▸") + "</button><time></time><span class='lvl " + level + "'>" + level + "</span><div class='msg'></div><div class='detail'><div class='kv'></div><div class='row-actions'><button class='btn ctx'>show context</button><button class='btn copy'>Copy log</button></div></div>";
+        article.querySelector("time").textContent = formatTime(row._time_text);
+        article.querySelector(".msg").textContent = row._msg || "";
+        const kv = article.querySelector(".kv");
+        const entries = [["_time", formatTime(row._time_text)], ["_stream", row._stream || ""]].concat(Object.keys(row).filter((k) => !["_time", "_time_text", "_stream"].includes(k)).map((k) => [k, fieldText(row, k)]));
+        for (const [k, v] of entries) {
+          const a = document.createElement("span"); a.textContent = k;
+          const b = document.createElement("span"); b.textContent = v;
+          kv.append(a, b);
+        }
+        article.querySelector(".caret").onclick = () => {
+          article.classList.toggle("open");
+          article.querySelector(".caret").textContent = article.classList.contains("open") ? "▾" : "▸";
+        };
+        article.querySelector(".copy").onclick = () => navigator.clipboard.writeText(JSON.stringify(row));
+        article.querySelector(".ctx").onclick = () => {
+          $("query").value = row._stream || "*";
+          state.range = "custom";
+          const t = BigInt(row._time_text || "0");
+          state.customStart = String(t - 30n * 1000000000n);
+          state.customEnd = String(t + 30n * 1000000000n);
+          run();
+        };
+        root.append(article);
+      });
+    }
+
+    async function loadHits() {
+      const started = performance.now();
+      const step = stepForRange();
+      const query = $("statsView").checked && !$("query").value.includes("| stats")
+        ? effectiveQuery() + " | stats count() hits"
+        : effectiveQuery();
+      if ($("statsView").checked) {
+        const response = await api("/select/logsql/stats_query_range", { query: $("query").value.includes("| stats") ? effectiveQuery() : effectiveQuery() + " | stats count() hits", step });
+        const text = await response.text();
+        const points = text.trim().startsWith("{") && text.includes("\"values\"") ? (JSON.parse(text).values || []) : parseRows(text);
+        state.hits = fillBuckets(points.map((p) => ({ start: String(p.start || p._time_text || p._time || ""), count: Number(p.count || p.hits || 0) })), step);
+        state.groups = [];
+      } else if ($("groupBy").value) {
+        const json = await (await api("/select/logsql/hits", { query: effectiveQuery(), step, field: $("groupBy").value })).json();
+        const groups = (json.hits || []).slice().sort((a, b) => (b.total || 0) - (a.total || 0)).slice(0, 5);
+        const totals = {};
+        for (const group of groups) {
+          (group.timestamps || []).forEach((ts, idx) => { totals[ts] = (totals[ts] || 0) + Number(group.values[idx] || 0); });
+        }
+        state.hits = fillBuckets(Object.keys(totals).sort().map((start) => ({ start, count: totals[start] })), step);
+        state.groups = groups.map((group) => ({
+          name: Object.values(group.fields || {})[0] || "",
+          points: (group.timestamps || []).map((ts, idx) => ({ start: String(ts), count: Number(group.values[idx] || 0) }))
+        }));
+      } else {
+        const json = await (await api("/select/logsql/hits", { query: effectiveQuery(), step })).json();
+        state.hits = fillBuckets(json.hits || [], step);
+        state.groups = [];
+      }
+      $("hitsMs").textContent = Math.round(performance.now() - started) + " ms";
+      $("totalHits").textContent = String(state.hits.reduce((s, h) => s + h.count, 0));
+      drawChart($("hist"), seriesFromHits(), true);
     }
 
     async function run() {
       stopTail();
-      const query = form.query.value.trim() || "*";
-      const full = fullQuery();
-      const stats = query.includes("| stats");
-      status.textContent = "查询中…";
-      const body = new URLSearchParams({ query: full, limit: "1000" });
-      const logs = await fetch(stats ? "/select/logsql/stats_query" : "/select/logsql/query", { method: "POST", headers: tenantHeaders(), body });
-      if (!logs.ok) throw new Error(await logs.text());
-      const queryId = logs.headers.get("x-query-id");
-      rows = parseRows(await logs.text());
-      const hits = await fetch("/select/logsql/hits", { method: "POST", headers: tenantHeaders(), body: new URLSearchParams({ query: full, step: "1m" }) });
-      const hitJson = hits.ok ? await hits.json() : { hits: [] };
-      drawHist(hist, hitJson.hits || [], "count");
-      if (stats) {
-        view = "stats";
-        chart.hidden = false;
-        const range = await fetch("/select/logsql/stats_query_range", {
-          method: "POST",
-          headers: tenantHeaders(),
-          body: new URLSearchParams({ query: full, step: "1m" }),
+      if (state.abort) state.abort.abort();
+      state.abort = new AbortController();
+      const query = effectiveQuery();
+      const stats = query.includes("| stats") || $("statsView").checked;
+      $("status").className = "status";
+      $("status").textContent = "查询中…";
+      $("queryMeta").textContent = "Query";
+      $("tip").hidden = true;
+      if (!state.selected) $("rangeNote").textContent = "拖选或点击柱可缩小时间范围。";
+      state.queryBounds = rangeBounds();
+      renderChips();
+      try {
+        const started = performance.now();
+        const limit = String(Math.max(1, Number($("limit").value) || 50));
+        const path = stats ? "/select/logsql/stats_query" : "/select/logsql/query";
+        const response = await api(path, { query: stats && !query.includes("| stats") ? query + " | stats count() hits" : query, limit });
+        const queryId = response.headers.get("x-query-id");
+        state.rows = parseRows(await response.text()).sort((a, b) => {
+          const left = BigInt(a._time_text || "0");
+          const right = BigInt(b._time_text || "0");
+          return left === right ? 0 : left > right ? -1 : 1;
         });
-        const text = range.ok ? await range.text() : "";
-        const points = text.trim().startsWith("{") && text.includes("\"values\"")
-          ? (JSON.parse(text).values || [])
-          : parseRows(text);
-        drawHist(chart, points, points[0] && points[0].count != null ? "count" : "hits");
-      } else {
-        chart.hidden = true;
+        $("queryMeta").textContent = "Query · " + Math.round(performance.now() - started) + " ms";
+        $("status").textContent = state.rows.length + " 行" + (queryId ? " · 查询 " + queryId : "");
+        remember(query);
+        await loadHits();
+        if (state.view !== "live") renderLogs();
+        await loadFields();
+        const url = new URL(location.href);
+        url.searchParams.set("query", $("query").value.trim() || "*");
+        history.replaceState(null, "", url);
+        if (state.page === "overview") await loadOverview();
+      } catch (error) {
+        if (error.name === "AbortError") return;
+        $("status").className = "status err";
+        $("status").textContent = String(error);
       }
-      status.textContent = rows.length + " 行";
-      if (queryId) {
-        const info = await fetch("/select/logsql/query_stats?id=" + encodeURIComponent(queryId));
-        if (info.ok) {
-          const json = await info.json();
-          diag.textContent = "查询 " + json.id + " · " + json.rows + " 行 · " + json.elapsed_ms + " ms";
-        }
-      }
-      draw();
-      await loadFacets(full);
-      const url = new URL(location.href);
-      url.searchParams.set("query", query);
-      history.replaceState(null, "", url);
+    }
+
+    function remember(query) {
+      const key = "sflogs.history";
+      const items = JSON.parse(localStorage.getItem(key) || "[]").filter((item) => item !== query);
+      items.unshift(query);
+      localStorage.setItem(key, JSON.stringify(items.slice(0, 20)));
     }
 
     function stopTail() {
-      if (tailAbort) tailAbort.abort();
-      tailAbort = null;
-      document.getElementById("tail").hidden = false;
-      document.getElementById("stop").hidden = true;
+      if (state.tailAbort) state.tailAbort.abort();
+      state.tailAbort = null;
     }
 
     async function startTail() {
       stopTail();
-      view = "stream";
-      tailAbort = new AbortController();
-      document.getElementById("tail").hidden = true;
-      document.getElementById("stop").hidden = false;
-      status.textContent = "Live Tail 中…";
+      state.view = "live";
+      state.livePaused = false;
+      state.tailAbort = new AbortController();
+      $("pauseLive").textContent = "Pause";
       const response = await fetch("/select/logsql/tail", {
-        method: "POST",
-        headers: tenantHeaders(),
-        body: new URLSearchParams({ query: fullQuery() }),
-        signal: tailAbort.signal,
+        method: "POST", headers: headers(), body: form({ query: effectiveQuery() }), signal: state.tailAbort.signal
       });
       if (!response.ok) throw new Error(await response.text());
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
-      rows = [];
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop();
+        if (state.livePaused) continue;
         for (const line of lines) {
           if (!line) continue;
           const row = JSON.parse(line);
-          row._time_text = timeText(line);
-          rows.push(row);
-          if (rows.length > 500) rows.shift();
+          const match = line.match(/"_time":"?(-?\d+)"?/);
+          row._time_text = match ? match[1] : "";
+          state.liveRows.push(row);
+          if (state.liveRows.length > 500) state.liveRows.shift();
         }
-        status.textContent = "Live Tail · " + rows.length + " 行";
-        draw();
+        $("liveCount").textContent = String(state.liveRows.length);
+        renderLogs();
       }
     }
 
-    async function download(format) {
-      const response = await fetch("/select/logsql/export", {
-        method: "POST",
-        headers: tenantHeaders(),
-        body: new URLSearchParams({ query: fullQuery(), format }),
+    async function loadOverview() {
+      $("overviewStatus").textContent = "加载 Overview…";
+      state.queryBounds = rangeBounds();
+      try {
+        const totalRows = parseRows(await (await api("/select/logsql/stats_query", { query: "* | stats count() as total" })).text());
+        const streamRows = parseRows(await (await api("/select/logsql/stats_query", { query: "* | stats count_uniq(_stream) as streams" })).text());
+        const total = Number((totalRows[0] && (totalRows[0].total || totalRows[0].count)) || 0);
+        const streams = Number((streamRows[0] && (streamRows[0].streams || streamRows[0].count_uniq)) || 0);
+        const bounds = rangeBounds();
+        let seconds = bounds.seconds;
+        if (!seconds) {
+          const jsonHits = await (await api("/select/logsql/hits", { query: "*", step: "1h" })).json();
+          const starts = (jsonHits.hits || []).map((item) => BigInt(item.start));
+          if (starts.length) seconds = Math.max(1, Number(starts[starts.length - 1] - starts[0]) / 1e9 + 3600);
+          else seconds = 1;
+        }
+        $("ovTotal").textContent = total.toLocaleString();
+        $("ovRate").textContent = (total / seconds).toFixed(2);
+        $("ovStreams").textContent = String(streams);
+        const step = stepForRange();
+        const json = await (await api("/select/logsql/hits", { query: "*", step })).json();
+        const hits = fillBuckets(json.hits || [], step);
+        $("ovHits").textContent = String(hits.reduce((s, h) => s + h.count, 0));
+        const saved = state.hits;
+        state.hits = hits;
+        drawChart($("histOverview"), [hits.map((h) => h.count)], false);
+        state.hits = saved;
+        const names = await (await api("/select/logsql/field_names", { query: "*" })).json();
+        const body = $("ovFields");
+        body.replaceChildren();
+        const denom = Math.max(1, total);
+        for (const item of names.values || []) {
+          const tr = document.createElement("tr");
+          tr.innerHTML = "<td></td><td></td><td></td>";
+          tr.children[0].textContent = item.name;
+          tr.children[1].textContent = item.hits;
+          tr.children[2].textContent = ((Number(item.hits) / denom) * 100).toFixed(2) + "%";
+          tr.onclick = () => { $("ovField").value = item.name; loadOverviewValues(item.name); };
+          body.append(tr);
+        }
+        const select = $("ovField");
+        const fieldNames = (names.values || []).map((item) => item.name);
+        select.innerHTML = fieldNames.map((name) => "<option>" + name + "</option>").join("");
+        const preferred = ["app", "level", "host"].find((name) => fieldNames.includes(name)) || fieldNames[0];
+        if (preferred) {
+          select.value = preferred;
+          await loadOverviewValues(preferred);
+        }
+        $("overviewStatus").textContent = "";
+      } catch (error) {
+        $("overviewStatus").className = "status err";
+        $("overviewStatus").textContent = String(error);
+      }
+    }
+
+    async function loadOverviewValues(field) {
+      const json = await (await api("/select/logsql/field_values", { query: "*", field, limit: "20" })).json();
+      const body = $("ovValues");
+      body.replaceChildren();
+      for (const item of json.values || []) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td></td><td></td>";
+        tr.children[0].textContent = item.value;
+        tr.children[1].textContent = item.hits;
+        body.append(tr);
+      }
+    }
+
+    function closeMenus() {
+      $("tenantMenu").hidden = true;
+      $("timeMenu").hidden = true;
+      $("tzMenu").hidden = true;
+      $("examples").hidden = true;
+      $("history").hidden = true;
+      $("complete").hidden = true;
+    }
+
+    $("tenantBtn").onclick = async (e) => { e.stopPropagation(); await loadTenants(); $("tenantMenu").hidden = !$("tenantMenu").hidden; };
+    $("timeBtn").onclick = (e) => { e.stopPropagation(); $("timeMenu").hidden = !$("timeMenu").hidden; };
+    $("tzBtn").onclick = (e) => { e.stopPropagation(); $("tzMenu").hidden = !$("tzMenu").hidden; };
+    $("tenantMenu").onclick = (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      state.tenant = { account: String(btn.dataset.account), project: String(btn.dataset.project) };
+      state.selected = null;
+      $("tenantBtn").textContent = "租户 " + tenantKey() + " ▾";
+      $("tenantLabel").textContent = tenantKey();
+      closeMenus();
+      if (state.page === "overview") loadOverview();
+      else run();
+    };
+    $("timeMenu").onclick = (e) => {
+      const btn = e.target.closest("button[data-range]");
+      if (!btn) return;
+      state.range = btn.dataset.range;
+      state.selected = null;
+      state.intervalManual = false;
+      $("timeBtn").textContent = RANGE_LABEL[state.range] + " ▾";
+      $("rangeLabel").textContent = RANGE_LABEL[state.range];
+      closeMenus();
+      if (state.page === "overview") loadOverview();
+      else run();
+    };
+    $("applyCustom").onclick = (e) => {
+      e.stopPropagation();
+      state.range = "custom";
+      state.selected = null;
+      state.intervalManual = false;
+      state.customStart = $("customStart").value.trim();
+      state.customEnd = $("customEnd").value.trim();
+      $("timeBtn").textContent = "自定义 ▾";
+      $("rangeLabel").textContent = "自定义";
+      closeMenus();
+      if (state.page === "overview") loadOverview();
+      else run();
+    };
+    $("tzMenu").onclick = (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      state.tz = btn.dataset.tz === "local" ? "local" : Number(btn.dataset.tz);
+      $("tzBtn").textContent = btn.textContent + " ▾";
+      closeMenus();
+      drawChart($("hist"), seriesFromHits(), true);
+      renderLogs();
+    };
+    document.addEventListener("click", closeMenus);
+    $("fieldSearch").oninput = (e) => renderFields(e.target.value);
+    $("hideSide").onclick = () => $("sidebar").classList.add("collapsed");
+    $("showSide").onclick = () => $("sidebar").classList.remove("collapsed");
+    $("toggleSide").onclick = () => $("sidebar").classList.toggle("collapsed");
+    $("runBtn").onclick = () => { if (state.abort && $("status").textContent === "查询中…") state.abort.abort(); else run(); };
+    $("interval").onchange = () => { state.intervalManual = true; loadHits(); };
+    $("groupBy").onchange = () => loadHits();
+    $("cumulative").onchange = () => drawChart($("hist"), seriesFromHits(), true);
+    $("statsView").onchange = () => run();
+    $("examplesBtn").onclick = (e) => {
+      e.stopPropagation();
+      const box = $("examples");
+      box.hidden = false;
+      box.replaceChildren();
+      EXAMPLES.forEach((query) => {
+        const button = document.createElement("button");
+        button.textContent = query;
+        button.onclick = () => { $("query").value = query; run(); };
+        box.append(button);
       });
-      if (!response.ok) throw new Error(await response.text());
+    };
+    $("historyBtn").onclick = (e) => {
+      e.stopPropagation();
+      const box = $("history");
+      box.hidden = false;
+      box.replaceChildren();
+      JSON.parse(localStorage.getItem("sflogs.history") || "[]").forEach((query) => {
+        const button = document.createElement("button");
+        button.textContent = query;
+        button.onclick = () => { $("query").value = query; run(); };
+        box.append(button);
+      });
+    };
+    $("query").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); run(); }
+    });
+    $("query").addEventListener("input", () => {
+      const box = $("complete");
+      const token = ($("query").value.split(/\s+/).pop() || "").toLowerCase();
+      const options = state.fieldNames.map((item) => item.name).filter((name) => name.toLowerCase().includes(token)).slice(0, 8);
+      if (!token || !options.length) { box.hidden = true; return; }
+      box.hidden = false;
+      box.replaceChildren();
+      options.forEach((name) => {
+        const button = document.createElement("button");
+        button.textContent = name;
+        button.onclick = () => {
+          $("query").value = $("query").value.replace(/[^\s]+$/, name + ":=");
+          box.hidden = true;
+          $("query").focus();
+        };
+        box.append(button);
+      });
+    });
+    document.querySelectorAll("#viewTabs button").forEach((button) => {
+      button.onclick = () => {
+        document.querySelectorAll("#viewTabs button").forEach((item) => item.classList.remove("active"));
+        button.classList.add("active");
+        state.view = button.dataset.view;
+        if (state.view === "live") startTail().catch((error) => { $("status").textContent = String(error); });
+        else { stopTail(); renderLogs(); }
+      };
+    });
+    $("pauseLive").onclick = () => {
+      state.livePaused = !state.livePaused;
+      $("pauseLive").textContent = state.livePaused ? "Resume" : "Pause";
+    };
+    $("clearLive").onclick = () => { state.liveRows = []; renderLogs(); };
+    $("downloadBtn").onclick = async () => {
+      const response = await fetch("/select/logsql/export", { method: "POST", headers: headers(), body: withRange(form({ query: effectiveQuery(), format: "jsonl" })) });
       const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url;
-      a.download = "sflogs." + (format === "jsonl" ? "jsonl" : format);
+      a.href = URL.createObjectURL(blob);
+      a.download = "sflogs.jsonl";
       a.click();
-      URL.revokeObjectURL(url);
-    }
-
-    async function showStatus() {
-      const response = await fetch("/api/v1/status");
-      if (!response.ok) throw new Error(await response.text());
-      const json = await response.json();
-      const node = document.getElementById("node");
-      node.hidden = false;
-      node.replaceChildren();
-      const title = document.createElement("h2");
-      title.textContent = "节点状态";
-      node.append(title);
-      const pre = document.createElement("pre");
-      pre.textContent = JSON.stringify(json, null, 2);
-      node.append(pre);
-    }
-
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      run().catch((error) => { status.textContent = String(error); });
+    };
+    document.querySelectorAll("nav.tabs button").forEach((button) => {
+      button.onclick = () => {
+        document.querySelectorAll("nav.tabs button").forEach((item) => item.classList.remove("active"));
+        button.classList.add("active");
+        state.page = button.dataset.page;
+        const overview = state.page === "overview";
+        $("queryPage").hidden = overview;
+        $("overviewPage").hidden = !overview;
+        if (overview) loadOverview();
+        else run();
+      };
     });
-    document.querySelectorAll("[data-view]").forEach((button) => {
-      button.addEventListener("click", () => { view = button.dataset.view; draw(); });
-    });
-    document.getElementById("tail").onclick = () => startTail().catch((error) => { status.textContent = String(error); });
-    document.getElementById("stop").onclick = stopTail;
-    document.getElementById("export-jsonl").onclick = () => download("jsonl").catch((error) => { status.textContent = String(error); });
-    document.getElementById("export-csv").onclick = () => download("csv").catch((error) => { status.textContent = String(error); });
-    document.getElementById("export-parquet").onclick = () => download("parquet").catch((error) => { status.textContent = String(error); });
-    document.getElementById("show-status").onclick = () => showStatus().catch((error) => { status.textContent = String(error); });
+    $("ovField").onchange = () => loadOverviewValues($("ovField").value);
+
+    $("interval").innerHTML = ["1s", "5s", "15s", "30s", "1m", "2m", "10m", "1h"].map((step) => "<option>" + step + "</option>").join("");
+    $("interval").value = "15s";
     const initial = new URLSearchParams(location.search).get("query");
-    if (initial) form.query.value = initial;
+    if (initial) $("query").value = initial;
+    if (window.innerWidth <= 900) $("sidebar").classList.add("collapsed");
+    loadTenants().then(run);
   </script>
 </body>
 </html>
